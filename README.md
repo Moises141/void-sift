@@ -15,7 +15,7 @@ A small, fast, quiet web browser for Windows written in Rust (`tao` + `wry` + We
   - **Split View (`Alt+Click` / `Ctrl+Alt+N`):** Side-by-side browsing with a draggable divider.
   - **Reader Mode (`Ctrl+Shift+R`) & Dusk (`Ctrl+Shift+D`):** Distraction-free reading and per-site auto-darkening.
 - **Pre-Network Shield & Curtain:** Native Rust ad/tracker blocking (including YouTube & SoundCloud ad filtering + custom filter rules), `Sec-GPC: 1`, click-ID stripping, and `Ctrl+Shift+H` persistent element hiding.
-- **Inline 12-Section Settings (`Ctrl+,`):** Searchable, scroll-preserving workspace settings plus local-first DPAPI-encrypted password vault and JSON state in `%LOCALAPPDATA%\Sift\`.
+- **Inline 12-Section Settings (`Ctrl+,`):** Searchable, scroll-preserving workspace settings plus local-first JSON state in `%LOCALAPPDATA%\Sift\`.
 
 ## Download
 

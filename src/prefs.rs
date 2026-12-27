@@ -341,13 +341,6 @@ pub struct Preferences {
     pub pin_links_new_tab: bool,
     pub pin_cross_deletes: bool,
 
-    // Passwords & Forms
-    pub saves_passwords: bool,
-    pub fills_passwords: bool,
-    pub passkeys_enabled: bool,
-    pub unlock_before_fill: bool,
-    pub fills_contacts: bool,
-    pub fills_cards: bool,
 
     // Privacy
     pub shielded: bool,
@@ -508,13 +501,6 @@ impl Default for Preferences {
             pin_slash: true,
             pin_links_new_tab: false,
             pin_cross_deletes: false,
-
-            saves_passwords: true,
-            fills_passwords: true,
-            passkeys_enabled: true,
-            unlock_before_fill: false,
-            fills_contacts: true,
-            fills_cards: true,
 
             shielded: true,
             custom_filters: String::new(),

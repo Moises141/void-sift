@@ -1,12 +1,6 @@
 use serde::{de::DeserializeOwned, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{LocalFree, HLOCAL};
-use windows::Win32::Security::Cryptography::{
-    CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB,
-};
-use windows_core::PCWSTR;
-
 /// Returns Sift's local data directory (`%LOCALAPPDATA%\Sift`, or `SIFT_DATA_DIR` if set).
 pub fn data_dir() -> PathBuf {
     let dir = if let Ok(custom) = std::env::var("SIFT_DATA_DIR") {
@@ -64,70 +58,6 @@ pub fn save_json<T: Serialize>(name: &str, value: &T) {
             let bak = path.with_extension("json.bak");
             let _ = fs::copy(&path, &bak);
         }
-        let _ = fs::rename(&tmp, &path);
-    }
-}
-
-/// Encrypts arbitrary bytes using Windows DPAPI (`CryptProtectData`), bound to the current Windows user.
-pub fn dpapi_encrypt(plain: &[u8]) -> Option<Vec<u8>> {
-    if plain.is_empty() {
-        return Some(Vec::new());
-    }
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: plain.len() as u32,
-        pbData: plain.as_ptr() as *mut u8,
-    };
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    unsafe {
-        CryptProtectData(&input, PCWSTR::null(), None, None, None, 0, &mut output).ok()?;
-        let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
-        let result = slice.to_vec();
-        let _ = LocalFree(Some(HLOCAL(output.pbData as _)));
-        Some(result)
-    }
-}
-
-/// Decrypts bytes protected by `dpapi_encrypt`.
-pub fn dpapi_decrypt(cipher: &[u8]) -> Option<Vec<u8>> {
-    if cipher.is_empty() {
-        return Some(Vec::new());
-    }
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: cipher.len() as u32,
-        pbData: cipher.as_ptr() as *mut u8,
-    };
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    unsafe {
-        CryptUnprotectData(&input, None, None, None, None, 0, &mut output).ok()?;
-        let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
-        let result = slice.to_vec();
-        let _ = LocalFree(Some(HLOCAL(output.pbData as _)));
-        Some(result)
-    }
-}
-
-/// Loads DPAPI-encrypted JSON vault (`vault.bin`), falling back cleanly if empty.
-pub fn load_vault<T: DeserializeOwned + Default>(name: &str) -> T {
-    let path = file_path(name);
-    let Ok(cipher) = fs::read(&path) else {
-        return T::default();
-    };
-    let Some(plain) = dpapi_decrypt(&cipher) else {
-        return T::default();
-    };
-    serde_json::from_slice(&plain).unwrap_or_default()
-}
-
-pub fn save_vault<T: Serialize>(name: &str, value: &T) {
-    let path = file_path(name);
-    let Ok(plain) = serde_json::to_vec(value) else {
-        return;
-    };
-    let Some(cipher) = dpapi_encrypt(&plain) else {
-        return;
-    };
-    let tmp = path.with_extension("bin.tmp");
-    if fs::write(&tmp, &cipher).is_ok() {
         let _ = fs::rename(&tmp, &path);
     }
 }
@@ -475,12 +405,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dpapi_roundtrip_and_bookmark_html_parse_and_sync() {
-        let secret = b"sift-vault-test-password-123";
-        let enc = dpapi_encrypt(secret).expect("dpapi encrypt");
-        let dec = dpapi_decrypt(&enc).expect("dpapi decrypt");
-        assert_eq!(dec, secret);
-
+    fn bookmark_html_parse_and_sync() {
         let html = r#"<DL><p><DT><A HREF="https://github.com/driceroland/Search">Search</A>"#;
         let parsed = parse_bookmarks_html(html);
         assert_eq!(parsed.len(), 1);

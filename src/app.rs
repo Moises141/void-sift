@@ -1,3 +1,9 @@
+use tao::platform::windows::WindowExtWindows as _;
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -36,8 +42,8 @@ use crate::scripts;
 use crate::shield::{normalize_host, strip_click_ids, Shield};
 use crate::state::{
     build_suggestions, display_host_or_url, extract_unread_count, prune_archived_tabs,
-    resolve_input, ArchivedTab, Bookmark, ClosedTab, ContactCard, Credential, ExtensionItem,
-    HistoryEntry, HomeTile, PaymentCard, PinFolder, Profile, SessionFile, Space, SplitPair,
+    resolve_input, ArchivedTab, Bookmark, ClosedTab, ExtensionItem,
+    HistoryEntry, HomeTile, PinFolder, Profile, SessionFile, Space, SplitPair,
     Suggestion, Tab, TabGroup, Veil,
 };
 use crate::store;
@@ -68,9 +74,6 @@ struct App {
     downloads: Vec<crate::state::DownloadItem>,
     hidden: HashMap<String, Vec<Veil>>,
     site_styles: HashMap<String, String>,
-    credentials: Vec<Credential>,
-    contact: ContactCard,
-    cards: Vec<PaymentCard>,
     extensions: Vec<ExtensionItem>,
 
     closed_tabs: Vec<ClosedTab>,
@@ -86,8 +89,6 @@ struct App {
     find_count: usize,
     page_ctx_open: bool,
     pending_page_ctx: Option<Value>,
-    pending_credential: Option<(String, String, String)>,
-    active_autofill_items: Vec<Value>,
 
     browser_sources: Vec<store::BrowserImportSource>,
     last_import_summary: Option<String>,
@@ -210,10 +211,7 @@ impl App {
         store::save_json("downloads.json", &self.downloads);
         store::save_json("hidden.json", &self.hidden);
         store::save_json("styles.json", &self.site_styles);
-        store::save_json("me.json", &self.contact);
         store::save_json("extensions.json", &self.extensions);
-        store::save_vault("vault.bin", &self.credentials);
-        store::save_vault("cards.bin", &self.cards);
     }
 
     fn sync_filter_context(&self) {
@@ -1218,32 +1216,9 @@ impl App {
 
     fn build_workspace_extras(&self) -> Value {
         let total_mem: f64 = self.session.tabs.iter().filter_map(|t| t.memory_mb).sum();
-        let safe_creds: Vec<Value> = self
-            .credentials
-            .iter()
-            .map(|c| json!({ "id": c.id, "host": c.host, "username": c.username }))
-            .collect();
-        let safe_cards: Vec<Value> = self
-            .cards
-            .iter()
-            .map(|c| {
-                json!({
-                    "id": c.id,
-                    "label": c.label,
-                    "holder": c.holder,
-                    "last4": c.last4,
-                    "exp_month": c.exp_month,
-                    "exp_year": c.exp_year,
-                    "network": c.network,
-                })
-            })
-            .collect();
         json!({
             "history": self.history,
             "archivedTabs": self.session.archived_tabs,
-            "credentials": safe_creds,
-            "contact": self.contact,
-            "cards": safe_cards,
             "extensions": self.extensions,
             "profiles": self.session.profiles,
             "activeProfileId": self.active_profile_id(),
@@ -1341,26 +1316,6 @@ impl App {
         }
 
         let total_mem: f64 = self.session.tabs.iter().filter_map(|t| t.memory_mb).sum();
-        let safe_creds: Vec<Value> = self
-            .credentials
-            .iter()
-            .map(|c| json!({ "id": c.id, "host": c.host, "username": c.username }))
-            .collect();
-        let safe_cards: Vec<Value> = self
-            .cards
-            .iter()
-            .map(|c| {
-                json!({
-                    "id": c.id,
-                    "label": c.label,
-                    "holder": c.holder,
-                    "last4": c.last4,
-                    "exp_month": c.exp_month,
-                    "exp_year": c.exp_year,
-                    "network": c.network,
-                })
-            })
-            .collect();
 
         let payload = json!({
             "mode": self.overlay_mode,
@@ -1383,9 +1338,6 @@ impl App {
             "downloads": self.downloads,
             "archivedTabs": self.session.archived_tabs,
             "switcherTabs": switcher_tabs,
-            "credentials": safe_creds,
-            "contact": self.contact,
-            "cards": safe_cards,
             "extensions": self.extensions,
             "browserSources": self.browser_sources,
             "lastImportSummary": self.last_import_summary,
@@ -1680,7 +1632,7 @@ impl App {
             ("c", true, false) => {
                 if let Some(t) = self.active_tab() {
                     let clean = strip_click_ids(&t.url);
-                    copy_to_clipboard(&clean);
+                    copy_to_clipboard(HWND(self.main_window.hwnd() as _), &clean);
                     self.show_toast("Copied clean address");
                 }
             }
@@ -2058,18 +2010,18 @@ impl App {
                         return;
                     }
                     "copyHref" if !href.is_empty() => {
-                        copy_to_clipboard(&strip_click_ids(href));
+                        copy_to_clipboard(HWND(self.main_window.hwnd() as _), &strip_click_ids(href));
                         self.show_toast("Copied link address");
                     }
                     "openMedia" if !media_src.is_empty() => {
                         self.open_new_tab(media_src, None, false, true);
                     }
                     "copyMedia" if !media_src.is_empty() => {
-                        copy_to_clipboard(media_src);
+                        copy_to_clipboard(HWND(self.main_window.hwnd() as _), media_src);
                         self.show_toast("Copied media address");
                     }
                     "copySel" if !selection.is_empty() => {
-                        copy_to_clipboard(selection);
+                        copy_to_clipboard(HWND(self.main_window.hwnd() as _), selection);
                         self.show_toast("Copied text");
                     }
                     "searchSel" if !selection.is_empty() => {
@@ -2437,14 +2389,14 @@ impl App {
             "copyTabUrl" => {
                 if let Some(id) = msg.get("tabId").and_then(|v| v.as_str()) {
                     if let Some(t) = self.session.tabs.iter().find(|t| t.id == id) {
-                        copy_to_clipboard(&strip_click_ids(&t.url));
+                        copy_to_clipboard(HWND(self.main_window.hwnd() as _), &strip_click_ids(&t.url));
                         self.show_toast("Copied clean address");
                     }
                 }
             }
             "copyActiveUrl" => {
                 if let Some(t) = self.active_tab() {
-                    copy_to_clipboard(&strip_click_ids(&t.url));
+                    copy_to_clipboard(HWND(self.main_window.hwnd() as _), &strip_click_ids(&t.url));
                     self.show_toast("Copied clean address");
                     self.close_overlay();
                 }
@@ -2893,29 +2845,6 @@ impl App {
                 }
             }
             "closeFind" => self.close_find(),
-            "confirmSavePassword" => {
-                if let Some((host, user, pass)) = self.pending_credential.take() {
-                    self.credentials.retain(|c| !(c.host == host && c.username == user));
-                    self.credentials.push(Credential {
-                        id: Uuid::new_v4().to_string(),
-                        host,
-                        username: user,
-                        password: pass,
-                        updated_at: Utc::now(),
-                    });
-                    self.save_all();
-                    self.show_toast("Saved to Windows Password Vault");
-                }
-                let _ = self
-                    .chrome_wv
-                    .evaluate_script("window.__showPasswordOffer && window.__showPasswordOffer(null);");
-            }
-            "dismissSavePassword" => {
-                self.pending_credential = None;
-                let _ = self
-                    .chrome_wv
-                    .evaluate_script("window.__showPasswordOffer && window.__showPasswordOffer(null);");
-            }
             "bookmarkCurrent" => {
                 self.bookmark_active_tab();
                 self.push_overlay_state();
@@ -3032,37 +2961,6 @@ impl App {
                 if let Some(id) = msg.get("id").and_then(|v| v.as_str()) {
                     self.session.home_tiles.retain(|t| t.id != id);
                     self.push_chrome_state();
-                    self.save_all();
-                }
-            }
-            "addCredential" => {
-                let host = msg.get("host").and_then(|v| v.as_str()).unwrap_or("");
-                let user = msg.get("username").and_then(|v| v.as_str()).unwrap_or("");
-                let pass = msg.get("password").and_then(|v| v.as_str()).unwrap_or("");
-                if !host.is_empty() && !user.is_empty() {
-                    self.credentials.push(Credential {
-                        id: Uuid::new_v4().to_string(),
-                        host: normalize_host(host),
-                        username: user.to_string(),
-                        password: pass.to_string(),
-                        updated_at: Utc::now(),
-                    });
-                    self.push_overlay_state();
-                    self.save_all();
-                }
-            }
-            "copyCredential" => {
-                if let Some(id) = msg.get("id").and_then(|v| v.as_str()) {
-                    if let Some(c) = self.credentials.iter().find(|c| c.id == id) {
-                        copy_to_clipboard(&c.password);
-                        self.show_toast("Copied password");
-                    }
-                }
-            }
-            "deleteCredential" => {
-                if let Some(id) = msg.get("id").and_then(|v| v.as_str()) {
-                    self.credentials.retain(|c| c.id != id);
-                    self.push_overlay_state();
                     self.save_all();
                 }
             }
@@ -3309,87 +3207,6 @@ impl App {
                     self.save_all();
                 }
             }
-            "saveContactCard" => {
-                if let Some(cval) = msg.get("contact") {
-                    if let Ok(card) = serde_json::from_value::<ContactCard>(cval.clone()) {
-                        self.contact = card;
-                        self.push_overlay_state();
-                        self.save_all();
-                        self.show_toast("Saved contact Me card");
-                    }
-                }
-            }
-            "addPaymentCard" => {
-                let holder = msg.get("holder").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let num = msg.get("number").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let exp_m = msg.get("expMonth").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let exp_y = msg.get("expYear").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let digits: String = num.chars().filter(|c| c.is_ascii_digit()).collect();
-                if digits.len() >= 4 {
-                    let last4 = digits[digits.len().saturating_sub(4)..].to_string();
-                    let net = PaymentCard::detect_network(&digits).to_string();
-                    self.cards.push(PaymentCard {
-                        id: Uuid::new_v4().to_string(),
-                        label: net.clone(),
-                        holder: holder.to_string(),
-                        number: digits,
-                        last4,
-                        exp_month: exp_m.to_string(),
-                        exp_year: exp_y.to_string(),
-                        network: net,
-                    });
-                    self.push_overlay_state();
-                    self.save_all();
-                    self.show_toast("Saved card in DPAPI vault");
-                }
-            }
-            "deletePaymentCard" => {
-                if let Some(id) = msg.get("id").and_then(|v| v.as_str()) {
-                    self.cards.retain(|c| c.id != id);
-                    self.push_overlay_state();
-                    self.save_all();
-                }
-            }
-            "fillAccountItem" => {
-                let idx = msg.get("idx").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                if let Some(item) = self.active_autofill_items.get(idx).cloned() {
-                    let _ = self.chrome_wv.evaluate_script(
-                        "window.__showAccountCard && window.__showAccountCard(null);",
-                    );
-                    if let Some(aid) = self.active_tab_id() {
-                        if let Some(wv) = self.tab_wvs.get(&aid) {
-                            let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                            let ref_id = item.get("refId").and_then(|v| v.as_str()).unwrap_or("");
-                            match kind {
-                                "password" => {
-                                    if let Some(cred) = self.credentials.iter().find(|c| c.id == ref_id) {
-                                        let u = serde_json::to_string(&cred.username).unwrap_or_else(|_| "\"\"".into());
-                                        let p = serde_json::to_string(&cred.password).unwrap_or_else(|_| "\"\"".into());
-                                        let _ = wv.evaluate_script(&format!(
-                                            "window.__siftFillCredential && window.__siftFillCredential({u}, {p});"
-                                        ));
-                                    }
-                                }
-                                "contact" => {
-                                    let cjson = serde_json::to_string(&self.contact).unwrap_or_else(|_| "{}".into());
-                                    let _ = wv.evaluate_script(&format!(
-                                        "window.__siftFillContact && window.__siftFillContact({cjson});"
-                                    ));
-                                }
-                                "card" => {
-                                    if let Some(card) = self.cards.iter().find(|c| c.id == ref_id) {
-                                        let cjson = serde_json::to_string(card).unwrap_or_else(|_| "{}".into());
-                                        let _ = wv.evaluate_script(&format!(
-                                            "window.__siftFillCard && window.__siftFillCard({cjson});"
-                                        ));
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
             "restoreArchivedTab" => {
                 if let Some(id) = msg.get("id").and_then(|v| v.as_str()) {
                     if let Some(pos) = self.session.archived_tabs.iter().position(|t| t.id == id) {
@@ -3434,7 +3251,6 @@ impl App {
             "settings_tabs" => self.open_settings_section("tabs"),
             "settings_browsing" => self.open_settings_section("browsing"),
             "settings_spaces" => self.open_settings_section("spaces"),
-            "settings_passwords" => self.open_settings_section("passwords"),
             "settings_privacy" => self.open_settings_section("privacy"),
             "settings_extensions" => self.open_settings_section("extensions"),
             "settings_shortcuts" => self.open_settings_section("keyboard"),
@@ -3628,21 +3444,6 @@ impl App {
             "profiles_in_one_window" => {
                 if let Some(v) = b {
                     self.prefs.profiles_in_one_window = v;
-                }
-            }
-            "passkeys_enabled" => {
-                if let Some(v) = b {
-                    self.prefs.passkeys_enabled = v;
-                }
-            }
-            "fills_contacts" => {
-                if let Some(v) = b {
-                    self.prefs.fills_contacts = v;
-                }
-            }
-            "fills_cards" => {
-                if let Some(v) = b {
-                    self.prefs.fills_cards = v;
                 }
             }
             "accent_color" => {
@@ -3909,21 +3710,6 @@ impl App {
                     self.prefs.pin_links_new_tab = v;
                 }
             }
-            "saves_passwords" => {
-                if let Some(v) = b {
-                    self.prefs.saves_passwords = v;
-                }
-            }
-            "fills_passwords" => {
-                if let Some(v) = b {
-                    self.prefs.fills_passwords = v;
-                }
-            }
-            "unlock_before_fill" => {
-                if let Some(v) = b {
-                    self.prefs.unlock_before_fill = v;
-                }
-            }
             "swipe_back_closes_tab" => {
                 if let Some(v) = b {
                     self.prefs.swipe_back_closes_tab = v;
@@ -4073,123 +3859,6 @@ impl App {
                             self.proxy.clone(),
                             PreviewPurpose::OverlayBackdrop(seq),
                         );
-                    }
-                }
-            }
-            "credentialCapture" => {
-                if !self.prefs.saves_passwords {
-                    return;
-                }
-                let host = msg
-                    .get("host")
-                    .and_then(|v| v.as_str())
-                    .map(normalize_host)
-                    .unwrap_or_default();
-                let user = msg.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let pass = msg.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                if !host.is_empty() && !pass.is_empty() {
-                    let exists = self
-                        .credentials
-                        .iter()
-                        .any(|c| c.host == host && c.username == user && c.password == pass);
-                    if !exists {
-                        self.pending_credential = Some((host.clone(), user, pass));
-                        let lit = serde_json::to_string(&host).unwrap_or_else(|_| "\"\"".into());
-                        let _ = self.chrome_wv.evaluate_script(&format!(
-                            "window.__showPasswordOffer && window.__showPasswordOffer({lit});"
-                        ));
-                    }
-                }
-            }
-            "inputAnchor" => {
-                let kind = msg.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                let host = msg
-                    .get("host")
-                    .and_then(|v| v.as_str())
-                    .map(normalize_host)
-                    .unwrap_or_default();
-                let mut items: Vec<Value> = Vec::new();
-                if matches!(kind, "password" | "username" | "email") && self.prefs.fills_passwords {
-                    for cred in self.credentials.iter().filter(|c| c.host == host || host.is_empty()) {
-                        items.push(json!({
-                            "kind": "password",
-                            "refId": cred.id,
-                            "title": cred.username,
-                            "subtitle": format!("Saved password · {}", cred.host),
-                        }));
-                    }
-                }
-                if matches!(kind, "name" | "email" | "phone" | "street" | "city" | "zip" | "state" | "country")
-                    && self.prefs.fills_contacts
-                    && !self.contact.is_empty()
-                {
-                    let sub = if !self.contact.email.is_empty() {
-                        self.contact.email.clone()
-                    } else {
-                        self.contact.phone.clone()
-                    };
-                    items.push(json!({
-                        "kind": "contact",
-                        "refId": "me",
-                        "title": if self.contact.name.is_empty() { "Fill Contact Details".into() } else { self.contact.name.clone() },
-                        "subtitle": sub,
-                    }));
-                }
-                if kind.starts_with("card") && self.prefs.fills_cards {
-                    for card in &self.cards {
-                        items.push(json!({
-                            "kind": "card",
-                            "refId": card.id,
-                            "title": format!("{} •••• {}", card.network, card.last4),
-                            "subtitle": format!("{} · {}/{}", card.holder, card.exp_month, card.exp_year),
-                        }));
-                    }
-                }
-                self.active_autofill_items = items.clone();
-                let items_json = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
-                if let Some(wv) = self.tab_wvs.get(&tab_id) {
-                    let _ = wv.evaluate_script(&format!(
-                        "window.__siftShowAccountCard && window.__siftShowAccountCard({items_json});"
-                    ));
-                }
-            }
-            "inputAnchorClear" => {
-                self.active_autofill_items.clear();
-                if let Some(wv) = self.tab_wvs.get(&tab_id) {
-                    let _ = wv.evaluate_script(
-                        "window.__siftShowAccountCard && window.__siftShowAccountCard(null);",
-                    );
-                }
-            }
-            "fillAccountItem" => {
-                let kind = msg.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                let ref_id = msg.get("refId").and_then(|v| v.as_str()).unwrap_or("");
-                if let Some(wv) = self.tab_wvs.get(&tab_id) {
-                    match kind {
-                        "password" => {
-                            if let Some(cred) = self.credentials.iter().find(|c| c.id == ref_id) {
-                                let u = serde_json::to_string(&cred.username).unwrap_or_else(|_| "\"\"".into());
-                                let p = serde_json::to_string(&cred.password).unwrap_or_else(|_| "\"\"".into());
-                                let _ = wv.evaluate_script(&format!(
-                                    "window.__siftFillCredential && window.__siftFillCredential({u}, {p});"
-                                ));
-                            }
-                        }
-                        "contact" => {
-                            let cjson = serde_json::to_string(&self.contact).unwrap_or_else(|_| "{}".into());
-                            let _ = wv.evaluate_script(&format!(
-                                "window.__siftFillContact && window.__siftFillContact({cjson});"
-                            ));
-                        }
-                        "card" => {
-                            if let Some(card) = self.cards.iter().find(|c| c.id == ref_id) {
-                                let cjson = serde_json::to_string(card).unwrap_or_else(|_| "{}".into());
-                                let _ = wv.evaluate_script(&format!(
-                                    "window.__siftFillCard && window.__siftFillCard({cjson});"
-                                ));
-                            }
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -4552,15 +4221,8 @@ impl App {
                 self.schedule_verify(10, 450);
             }
             10 => {
-                // Navigate to live login page + open inline Site Strip + test Floating Account Card + Clean Context Menu
+                // Navigate to live login page + open inline Site Strip + test Clean Context Menu
                 self.site_strip_open = true;
-                self.credentials.push(Credential {
-                    id: "verify-cred".into(),
-                    host: "example.com".into(),
-                    username: "demo@sift.app".into(),
-                    password: "secret".into(),
-                    updated_at: Utc::now(),
-                });
                 let html_page = "data:text/html;charset=utf-8,%3C!doctype%20html%3E%3Chtml%3E%3Cbody%20style='font-family:sans-serif;padding:48px;background:%23fafafa;color:%23222'%3E%3Ch1%3ESift%20Browser%20Verification%3C/h1%3E%3Cform%3E%3Cinput%20type='email'%20placeholder='Email'%20style='padding:8px;width:260px'%3E%3Cbr%3E%3Cbr%3E%3Cinput%20type='password'%20placeholder='Password'%20style='padding:8px;width:260px'%3E%3C/form%3E%3Carticle%3E%3Cp%3ESift%20runs%20quietly%20on%20Windows%20with%20minimal%20memory%20and%20Search%20calmness.%3C/p%3E%3C/article%3E%3C/body%3E%3C/html%3E";
                 if let Some(aid) = self.active_tab_id() {
                     self.navigate_tab(&aid, html_page);
@@ -4586,21 +4248,12 @@ impl App {
                         "#);
                     }
                 }
-                self.schedule_verify(12, 450);
-            }
-            12 => {
-                if let Some(aid) = self.active_tab_id() {
-                    if let Some(wv) = self.tab_wvs.get(&aid) {
-                        cap(wv, "06_account_autofill.png");
-                    }
-                }
-                self.schedule_verify(13, 350);
+                self.schedule_verify(13, 450);
             }
             13 => {
                 if let Some(aid) = self.active_tab_id() {
                     if let Some(wv) = self.tab_wvs.get(&aid) {
                         let _ = wv.evaluate_script(r#"
-                            window.__siftShowAccountCard && window.__siftShowAccountCard(null);
                             document.body.dispatchEvent(new MouseEvent('contextmenu', {
                                 bubbles: true, cancelable: true, clientX: 280, clientY: 180
                             }));
@@ -5045,15 +4698,32 @@ impl App {
     }
 }
 
-fn copy_to_clipboard(text: &str) {
-    let encoded = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
-    let _ = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!("Set-Clipboard -Value {encoded}"),
-        ])
-        .spawn();
+/// Writes text straight to the Windows clipboard. No shell is involved, so
+/// page-controlled text is never interpreted as a command.
+fn copy_to_clipboard(owner: HWND, text: &str) {
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return;
+        }
+        if EmptyClipboard().is_ok() {
+            if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
+                let dst = GlobalLock(mem) as *mut u16;
+                let mut owned_by_system = false;
+                if !dst.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                    let _ = GlobalUnlock(mem);
+                    owned_by_system =
+                        SetClipboardData(CF_UNICODETEXT, Some(HANDLE(mem.0))).is_ok();
+                }
+                if !owned_by_system {
+                    let _ = GlobalFree(Some(mem));
+                }
+            }
+        }
+        let _ = CloseClipboard();
+    }
 }
 
 pub fn run(initial_url: Option<String>) {
@@ -5127,10 +4797,7 @@ pub fn run(initial_url: Option<String>) {
     let downloads: Vec<crate::state::DownloadItem> = store::load_json("downloads.json");
     let hidden: HashMap<String, Vec<Veil>> = store::load_json("hidden.json");
     let site_styles: HashMap<String, String> = store::load_json("styles.json");
-    let contact: ContactCard = store::load_json("me.json");
     let extensions: Vec<ExtensionItem> = store::load_json("extensions.json");
-    let credentials: Vec<Credential> = store::load_vault("vault.bin");
-    let cards: Vec<PaymentCard> = store::load_vault("cards.bin");
     let browser_sources = Vec::new();
     let proxy_sources = proxy.clone();
     std::thread::spawn(move || {
@@ -5257,9 +4924,6 @@ pub fn run(initial_url: Option<String>) {
         downloads,
         hidden,
         site_styles,
-        credentials,
-        contact,
-        cards,
         extensions,
         closed_tabs: Vec::new(),
         recent_tab_ids: Vec::new(),
@@ -5273,8 +4937,6 @@ pub fn run(initial_url: Option<String>) {
         find_count: 0,
         page_ctx_open: false,
         pending_page_ctx: None,
-        pending_credential: None,
-        active_autofill_items: Vec::new(),
         browser_sources,
         last_import_summary: None,
         arc_undo_snapshot: None,

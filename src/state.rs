@@ -363,15 +363,6 @@ fn radix36(mut n: u32) -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Credential {
-    pub id: String,
-    pub host: String,
-    pub username: String,
-    pub password: String,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HomeTile {
     pub id: String,
     pub title: String,
@@ -403,57 +394,6 @@ pub fn prune_archived_tabs(items: &mut Vec<ArchivedTab>, now: i64) {
     items.retain(|t| t.archived_at >= cutoff);
     if items.len() > 500 {
         items.truncate(500);
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ContactCard {
-    pub name: String,
-    pub email: String,
-    pub phone: String,
-    pub street: String,
-    pub city: String,
-    pub state: String,
-    pub zip: String,
-    pub country: String,
-}
-
-impl ContactCard {
-    pub fn is_empty(&self) -> bool {
-        self.name.trim().is_empty()
-            && self.email.trim().is_empty()
-            && self.phone.trim().is_empty()
-            && self.street.trim().is_empty()
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PaymentCard {
-    pub id: String,
-    pub label: String,
-    pub holder: String,
-    pub number: String,
-    pub last4: String,
-    pub exp_month: String,
-    pub exp_year: String,
-    pub network: String,
-}
-
-impl PaymentCard {
-    pub fn detect_network(num: &str) -> &'static str {
-        let digits: String = num.chars().filter(|c| c.is_ascii_digit()).collect();
-        if digits.starts_with('4') {
-            "Visa"
-        } else if digits.starts_with("34") || digits.starts_with("37") {
-            "Amex"
-        } else if digits.starts_with('5') || digits.starts_with('2') {
-            "Mastercard"
-        } else if digits.starts_with('6') {
-            "Discover"
-        } else {
-            "Card"
-        }
     }
 }
 
@@ -726,7 +666,6 @@ pub fn build_suggestions(
         ("settings_themes", "Settings › Themes", ""),
         ("settings_tabs", "Settings › Tabs", ""),
         ("settings_spaces", "Settings › Spaces & Pins", ""),
-        ("settings_passwords", "Settings › Passwords", ""),
         ("settings_privacy", "Settings › Privacy", ""),
         ("settings_extensions", "Settings › Extensions", ""),
         ("settings_shortcuts", "Settings › Keyboard & Mouse", ""),
@@ -864,9 +803,5 @@ mod tests {
         assert_eq!(archived[0].id, "recent");
 
         assert_eq!(Profile::personal().webview_profile_name(), "Default");
-        assert_eq!(
-            PaymentCard::detect_network("4111 1111 1111 1111"),
-            "Visa"
-        );
     }
 }

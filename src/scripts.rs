@@ -1,7 +1,7 @@
 /// Builds the complete document-start injection script for a web page tab.
 /// Combines Search's Shield cosmetic CSS, YouTube pre-roll & ad scrubber,
 /// Curtain element hider + selector picker, Dusk auto-darkener, custom site CSS,
-/// Reader mode + Markdown helper, Picture-in-Picture, Password Vault bridge,
+/// Reader mode + Markdown helper, Picture-in-Picture, 
 /// Find-in-Page helper, and custom Context Menu event extractor.
 #[allow(clippy::too_many_arguments)]
 pub fn build_page_init_script(
@@ -125,74 +125,6 @@ pub fn build_page_init_script(
       isEditable: isEditable
     }});
   }}, false);
-
-  // Password Vault capture & autofill prompt triggers
-  document.addEventListener('submit', function(e) {{
-    var form = e.target;
-    if (!form || !form.querySelector) return;
-    var pw = form.querySelector('input[type="password"]');
-    if (!pw || !pw.value) return;
-    var userEl = form.querySelector('input[type="email"],input[name*="user" i],input[name*="mail" i],input[name*="login" i],input[type="text"]');
-    post({{
-      type: 'credentialCapture',
-      host: location.hostname,
-      username: userEl ? (userEl.value || '') : '',
-      password: pw.value
-    }});
-  }}, true);
-
-  function classifyInput(el) {{
-    if (!el || el.tagName !== 'INPUT') return null;
-    var t = (el.type || 'text').toLowerCase();
-    if (/^(hidden|submit|button|reset|checkbox|radio|file|image|range|color)$/.test(t)) return null;
-    if (t === 'password') return 'password';
-    var ac = (el.autocomplete || '').toLowerCase();
-    var meta = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '') + ' ' + ac).toLowerCase();
-    if (/cc-number|cardnumber|card.?num/.test(meta)) return 'cardNumber';
-    if (/cc-name|cardholder|name.?on.?card/.test(meta)) return 'cardHolder';
-    if (/cc-exp|exp.?date|expir/.test(meta)) return 'cardExp';
-    if (/username|user.?id|login/.test(meta)) return 'username';
-    if (t === 'email' || /\bemail\b|e-mail/.test(meta)) return 'email';
-    if (t === 'tel' || /phone|mobile|tel/.test(meta)) return 'phone';
-    if (/postal|zip/.test(meta)) return 'zip';
-    if (/street|address-line1|addr/.test(meta)) return 'street';
-    if (/address-level2|\bcity\b/.test(meta)) return 'city';
-    if (/address-level1|\bstate\b|province/.test(meta)) return 'state';
-    if (/country/.test(meta)) return 'country';
-    if (/full.?name|your.?name|\bfname\b|\blname\b/.test(meta)) return 'name';
-    return null;
-  }}
-
-  var activeAnchorEl = null, blurTimer = null;
-  function sendAnchor(el) {{
-    var kind = classifyInput(el);
-    if (!kind) return;
-    var r = el.getBoundingClientRect();
-    if (r.width < 20 || r.height < 12) return;
-    activeAnchorEl = el;
-    post({{
-      type: 'inputAnchor',
-      kind: kind,
-      host: location.hostname,
-      rect: {{ left: Math.round(r.left), top: Math.round(r.top), right: Math.round(r.right), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) }}
-    }});
-  }}
-  document.addEventListener('focusin', function(e) {{
-    if (blurTimer) {{ clearTimeout(blurTimer); blurTimer = null; }}
-    var el = e.target;
-    if (classifyInput(el)) sendAnchor(el);
-    else {{ activeAnchorEl = null; post({{ type: 'inputAnchorClear' }}); }}
-  }}, true);
-  document.addEventListener('focusout', function() {{
-    if (blurTimer) clearTimeout(blurTimer);
-    blurTimer = setTimeout(function() {{
-      activeAnchorEl = null;
-      post({{ type: 'inputAnchorClear' }});
-    }}, 160);
-  }}, true);
-  window.addEventListener('scroll', function() {{
-    if (activeAnchorEl && document.activeElement === activeAnchorEl) sendAnchor(activeAnchorEl);
-  }}, true);
 
   // Keyboard fallback & Backspace navigation inside document
   window.__siftPost = post;
@@ -783,23 +715,6 @@ window.__siftTogglePlayback = function() {
   return 'none';
 };
 
-window.__siftFillCredential = function(username, password) {
-  var pw = document.querySelector('input[type="password"]');
-  if (!pw) return false;
-  var scope = pw.form || document;
-  var userEl = scope.querySelector('input[type="email"],input[name*="user" i],input[name*="mail" i],input[name*="login" i],input[type="text"]');
-  var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-  if (userEl && username) {
-    setter.call(userEl, username);
-    userEl.dispatchEvent(new Event('input', { bubbles: true }));
-    userEl.dispatchEvent(new Event('change', { bubbles: true }));
-  }
-  setter.call(pw, password);
-  pw.dispatchEvent(new Event('input', { bubbles: true }));
-  pw.dispatchEvent(new Event('change', { bubbles: true }));
-  return true;
-};
-
 window.__siftFind = function(query, backwards) {
   if (!query) {
     try { window.getSelection().removeAllRanges(); } catch (e) {}
@@ -820,56 +735,6 @@ window.__siftFind = function(query, backwards) {
   return { found: found, count: count };
 };
 
-window.__siftShowAccountCard = function(items) {
-  var old = document.getElementById('__sift-acct-host');
-  if (!items || !items.length || !document.activeElement) {
-    if (old) old.remove();
-    return;
-  }
-  var rect = document.activeElement.getBoundingClientRect();
-  if (rect.width < 12) return;
-  if (old) old.remove();
-  var host = document.createElement('div');
-  host.id = '__sift-acct-host';
-  host.style.cssText = 'position:fixed;z-index:2147483647;left:' + Math.max(8, Math.round(rect.left)) + 'px;top:' + Math.round(rect.bottom + 6) + 'px;';
-  var root = host.attachShadow({ mode: 'closed' });
-  var style = document.createElement('style');
-  var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-  style.textContent = [
-    '.card{min-width:240px;max-width:340px;border-radius:10px;padding:5px;font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;box-shadow:0 12px 32px rgba(0,0,0,' + (dark ? '.55' : '.18') + ');background:' + (dark ? '#1c1c1e' : '#ffffff') + ';border:1px solid ' + (dark ? 'rgba(255,255,255,.14)' : 'rgba(0,0,0,.1)') + ';color:' + (dark ? '#ededed' : '#171717') + ';}',
-    '.row{width:100%;display:flex;align-items:center;gap:9px;padding:7px 9px;border:0;background:transparent;color:inherit;border-radius:7px;cursor:pointer;text-align:left;font-family:inherit;}',
-    '.row:hover{background:' + (dark ? 'rgba(255,255,255,.09)' : 'rgba(0,0,0,.05)') + ';}',
-    '.ico{width:22px;height:22px;border-radius:6px;background:' + (dark ? 'rgba(255,255,255,.08)' : 'rgba(0,0,0,.05)') + ';display:flex;align-items:center;justify-content:center;flex-shrink:0;}',
-    '.t{font-size:12.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
-    '.s{font-size:11px;color:' + (dark ? '#949498' : '#737373') + ';white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}'
-  ].join('');
-  var card = document.createElement('div');
-  card.className = 'card';
-  items.forEach(function(item, idx) {
-    var btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'row';
-    var svgPath = item.kind === 'card'
-      ? '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18"/>'
-      : item.kind === 'contact'
-        ? '<circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/>'
-        : '<circle cx="8" cy="15" r="4"/><path d="M11 12l8-8m-3 3 2 2"/>';
-    btn.innerHTML = '<span class="ico"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">' + svgPath + '</svg></span>'
-      + '<div style="flex:1;min-width:0"><div class="t"></div><div class="s"></div></div>';
-    btn.querySelector('.t').textContent = item.title || '';
-    btn.querySelector('.s').textContent = item.subtitle || '';
-    btn.addEventListener('mousedown', function(ev) {
-      ev.preventDefault();
-      if (window.__siftPost) window.__siftPost({ type: 'fillAccountItem', kind: item.kind, refId: item.refId, idx: idx });
-      host.remove();
-    });
-    card.appendChild(btn);
-  });
-  root.appendChild(style);
-  root.appendChild(card);
-  document.documentElement.appendChild(host);
-};
-
 window.__siftPasteAtContext = function() {
   var el = document.activeElement || window.__siftLastContextEl;
   if (el && el.focus) el.focus();
@@ -887,52 +752,6 @@ window.__siftPasteAtContext = function() {
   }
 };
 
-window.__siftFillContact = function(c) {
-  if (!c) return false;
-  var scope = (document.activeElement && document.activeElement.form) || document;
-  var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-  var inputs = Array.prototype.slice.call(scope.querySelectorAll('input'));
-  var setVal = function(el, v) {
-    if (!el || !v || el.value) return;
-    setter.call(el, v);
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-  };
-  inputs.forEach(function(el) {
-    var meta = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.autocomplete || '') + ' ' + (el.placeholder || '')).toLowerCase();
-    if (el.type === 'email' || /email|e-mail/.test(meta)) setVal(el, c.email);
-    else if (el.type === 'tel' || /phone|mobile|tel/.test(meta)) setVal(el, c.phone);
-    else if (/postal|zip/.test(meta)) setVal(el, c.zip);
-    else if (/street|address-line1|addr/.test(meta)) setVal(el, c.street);
-    else if (/city|address-level2/.test(meta)) setVal(el, c.city);
-    else if (/state|province|address-level1/.test(meta)) setVal(el, c.state);
-    else if (/country/.test(meta)) setVal(el, c.country);
-    else if (/name/.test(meta)) setVal(el, c.name);
-  });
-  return true;
-};
-
-window.__siftFillCard = function(card) {
-  if (!card) return false;
-  var scope = (document.activeElement && document.activeElement.form) || document;
-  var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-  var inputs = Array.prototype.slice.call(scope.querySelectorAll('input'));
-  var setVal = function(el, v) {
-    if (!el || !v) return;
-    setter.call(el, v);
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-  };
-  inputs.forEach(function(el) {
-    var meta = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.autocomplete || '') + ' ' + (el.placeholder || '')).toLowerCase();
-    if (/cc-number|cardnumber|card.?num/.test(meta)) setVal(el, card.number);
-    else if (/cc-name|cardholder|name.?on.?card/.test(meta)) setVal(el, card.holder);
-    else if (/cc-exp-month|exp.?month/.test(meta)) setVal(el, card.exp_month);
-    else if (/cc-exp-year|exp.?year/.test(meta)) setVal(el, card.exp_year);
-    else if (/cc-exp|exp.?date|expir/.test(meta)) setVal(el, (card.exp_month || '') + '/' + (card.exp_year || ''));
-  });
-  return true;
-};
 "#;
 
 #[cfg(test)]
