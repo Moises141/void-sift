@@ -410,6 +410,12 @@ pub struct ExtensionItem {
     pub enabled: bool,
     pub allow_private: bool,
     pub pinned: bool,
+    /// Kept after removal so profiles with no open tab can still drop it.
+    pub removed: bool,
+    /// Sites the manifest asks to run on, shown in Settings.
+    pub sites: Vec<String>,
+    pub popup_page: Option<String>,
+    pub options_page: Option<String>,
 }
 
 impl Default for ExtensionItem {
@@ -425,6 +431,10 @@ impl Default for ExtensionItem {
             enabled: true,
             allow_private: false,
             pinned: true,
+            removed: false,
+            sites: Vec::new(),
+            popup_page: None,
+            options_page: None,
         }
     }
 }

@@ -26,10 +26,10 @@ use wry::{
 };
 
 use crate::engine::{
-    add_browser_extension_to_webview, apply_dwm_window_style, attach_accelerator_hook,
+    apply_dwm_window_style, attach_accelerator_hook,
     attach_tab_com_hooks, bring_webview_to_front, capture_preview_async, create_shared_environment,
     encode_png_data_url, fetch_rss_feed_async, fetch_suggestions_async, go_back, go_forward,
-    inspect_unpacked_extension, install_extension_from_store_async, manage_webview_extension,
+    inspect_unpacked_extension, install_extension_from_store_async, sync_profile_extensions,
     query_renderer_memory_mb, query_total_tree_memory_mb, query_webview_favicon, reload,
     set_chrome_transparent, set_low_memory, set_muted, set_preferred_color_scheme,
     set_window_class_bg, set_zoom, stop_loading, trim_process_tree_working_set, EngineEvent,
@@ -48,6 +48,11 @@ use crate::state::{
 };
 use crate::store;
 use crate::ui;
+
+use crate::extensions::Wanted;
+
+const PRIVATE_PROFILE: &str = "sift_private";
+const UI_PROFILE: &str = "sift_ui";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingPreview {
@@ -661,7 +666,9 @@ impl App {
             });
 
         if tab.private {
-            builder = builder.with_incognito(true);
+            // A separate profile name, so turning an extension off for private
+            // tabs can never turn it off for normal ones.
+            builder = builder.with_incognito(true).with_profile_name(PRIVATE_PROFILE);
         } else {
             let prof_id = if space.profile_id.is_empty() {
                 &self.session.active_profile_id
@@ -670,22 +677,6 @@ impl App {
             };
             let prof_name = self.profile_by_id(prof_id).webview_profile_name();
             builder = builder.with_profile_name(&prof_name);
-        }
-
-        // Inject enabled unpacked Chromium content scripts if applicable
-        for ext in &self.extensions {
-            if ext.enabled && (!tab.private || ext.allow_private) && !ext.dir_path.is_empty() {
-                if let Ok(info) = inspect_unpacked_extension(Path::new(&ext.dir_path)) {
-                    for (_matches, js_files, _run_start) in info.content_scripts {
-                        for rel in js_files {
-                            let script_path = Path::new(&ext.dir_path).join(rel);
-                            if let Ok(code) = std::fs::read_to_string(&script_path) {
-                                builder = builder.with_initialization_script(&code);
-                            }
-                        }
-                    }
-                }
-            }
         }
 
         if let Ok(mut ctx) = self.filter_ctx.write() {
@@ -709,11 +700,39 @@ impl App {
             if tab.muted {
                 set_muted(&wv, true);
             }
+            self.sync_extensions(&wv, tab.private);
             self.tab_wvs.insert(tab.id.clone(), wv);
             if let Some(t) = self.session.tabs.iter_mut().find(|t| t.id == tab_id) {
                 t.is_live = true;
                 t.sleeping = false;
             }
+        }
+    }
+
+    fn sync_extensions(&self, webview: &WebView, private: bool) {
+        let wanted = self
+            .extensions
+            .iter()
+            .map(|e| Wanted {
+                item_id: e.id.clone(),
+                native_id: e.native_id.clone(),
+                dir_path: e.dir_path.clone(),
+                enabled: e.enabled,
+                allow_private: e.allow_private,
+                removed: e.removed,
+            })
+            .collect();
+        if let Err(e) = sync_profile_extensions(webview, wanted, private, self.proxy.clone()) {
+            self.show_toast(&format!("Extensions unavailable: {e}"));
+        }
+    }
+
+    /// Applies an extension change to every profile that has a tab open.
+    /// Other profiles catch up when their next tab is created.
+    fn sync_all_extensions(&self) {
+        for (tab_id, wv) in &self.tab_wvs {
+            let private = self.session.tabs.iter().any(|t| &t.id == tab_id && t.private);
+            self.sync_extensions(wv, private);
         }
     }
 
@@ -1124,6 +1143,20 @@ impl App {
         let ph = (ch - 72.0).max(180.0);
         let proxy_nw = self.proxy.clone();
         let sid = self.active_space_id();
+        let private = self.active_tab().is_some_and(|t| t.private);
+        let profile_name = if private {
+            PRIVATE_PROFILE.to_string()
+        } else {
+            let space_profile = self
+                .session
+                .spaces
+                .iter()
+                .find(|s| s.id == sid)
+                .map(|s| s.profile_id.clone())
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| self.session.active_profile_id.clone());
+            self.profile_by_id(&space_profile).webview_profile_name()
+        };
         if let Ok(pwv) = WebViewBuilder::new()
             .with_environment(self.env.clone())
             .with_bounds(Self::make_rect(px, py, pw, ph))
@@ -1131,6 +1164,8 @@ impl App {
             .with_default_context_menus(false)
             .with_browser_accelerator_keys(false)
             .with_url(url)
+            .with_incognito(private)
+            .with_profile_name(&profile_name)
             .with_new_window_req_handler(move |u, _| {
                 let _ = proxy_nw.send_event(EngineEvent::OpenLinkInTab {
                     url: u,
@@ -1142,6 +1177,9 @@ impl App {
             .build_as_child(&self.main_window)
         {
             attach_accelerator_hook(&pwv, self.proxy.clone());
+            let look = if self.effective_dark() { Look::Dark } else { Look::Light };
+            set_preferred_color_scheme(&pwv, look);
+            self.sync_extensions(&pwv, private);
             self.peek_wv = Some(pwv);
         }
         self.layout_webviews();
@@ -1219,7 +1257,7 @@ impl App {
         json!({
             "history": self.history,
             "archivedTabs": self.session.archived_tabs,
-            "extensions": self.extensions,
+            "extensions": self.extensions.iter().filter(|e| !e.removed).collect::<Vec<_>>(),
             "profiles": self.session.profiles,
             "activeProfileId": self.active_profile_id(),
             "browserSources": self.browser_sources,
@@ -1338,7 +1376,7 @@ impl App {
             "downloads": self.downloads,
             "archivedTabs": self.session.archived_tabs,
             "switcherTabs": switcher_tabs,
-            "extensions": self.extensions,
+            "extensions": self.extensions.iter().filter(|e| !e.removed).collect::<Vec<_>>(),
             "browserSources": self.browser_sources,
             "lastImportSummary": self.last_import_summary,
             "arcReport": self.arc_report,
@@ -3026,15 +3064,11 @@ impl App {
                             .and_then(|n| n.to_str())
                             .unwrap_or("")
                             .to_string();
-                        if !id.is_empty() && !self.extensions.iter().any(|e| e.id == id) {
-                            let native_id = self
-                                .active_tab_id()
-                                .and_then(|aid| self.tab_wvs.get(&aid))
-                                .and_then(|wv| add_browser_extension_to_webview(wv, &dir).ok())
-                                .unwrap_or_default();
+                        if !id.is_empty() && !self.extensions.iter().any(|e| e.id == id && !e.removed) {
+                            self.extensions.retain(|e| e.id != id);
                             self.extensions.push(ExtensionItem {
                                 id,
-                                native_id,
+                                native_id: String::new(),
                                 name: info.name,
                                 version: info.version,
                                 description: info.description,
@@ -3043,11 +3077,16 @@ impl App {
                                 enabled: true,
                                 allow_private: false,
                                 pinned: true,
+                                removed: false,
+                                sites: info.sites,
+                                popup_page: info.popup_page,
+                                options_page: info.options_page,
                             });
                             ext_added += 1;
                         }
                     }
                 }
+                self.sync_all_extensions();
                 self.last_import_summary = Some(format!(
                     "Imported {bm_added} bookmarks & {ext_added} extensions"
                 ));
@@ -3078,24 +3117,26 @@ impl App {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     match inspect_unpacked_extension(&dir) {
                         Ok(info) => {
-                            let native_id = self
-                                .active_tab_id()
-                                .and_then(|aid| self.tab_wvs.get(&aid))
-                                .and_then(|wv| add_browser_extension_to_webview(wv, &dir).ok())
-                                .unwrap_or_default();
                             let id = Uuid::new_v4().to_string();
+                            let dir_path = dir.to_string_lossy().into_owned();
+                            self.extensions.retain(|e| e.dir_path != dir_path);
                             self.extensions.push(ExtensionItem {
                                 id,
-                                native_id,
+                                native_id: String::new(),
                                 name: info.name.clone(),
                                 version: info.version,
                                 description: info.description,
-                                dir_path: dir.to_string_lossy().into_owned(),
+                                dir_path,
                                 store_url: None,
                                 enabled: true,
                                 allow_private: false,
                                 pinned: true,
+                                removed: false,
+                                sites: info.sites,
+                                popup_page: info.popup_page,
+                                options_page: info.options_page,
                             });
+                            self.sync_all_extensions();
                             self.push_overlay_state();
                             self.save_all();
                             self.show_toast(&format!("Loaded extension {}", info.name));
@@ -3107,20 +3148,10 @@ impl App {
             "toggleExtension" => {
                 let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 let en = msg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-                let native_id = self
-                    .extensions
-                    .iter()
-                    .find(|e| e.id == id)
-                    .map(|e| e.native_id.clone())
-                    .unwrap_or_default();
-                if !native_id.is_empty() {
-                    if let Some(wv) = self.active_tab_id().and_then(|aid| self.tab_wvs.get(&aid)) {
-                        let _ = manage_webview_extension(wv, &native_id, false, en);
-                    }
-                }
                 if let Some(e) = self.extensions.iter_mut().find(|e| e.id == id) {
                     e.enabled = en;
                 }
+                self.sync_all_extensions();
                 self.push_overlay_state();
                 self.save_all();
             }
@@ -3130,20 +3161,35 @@ impl App {
                 if let Some(e) = self.extensions.iter_mut().find(|e| e.id == id) {
                     e.allow_private = allow;
                 }
+                self.sync_all_extensions();
                 self.save_all();
             }
             "removeExtension" => {
                 let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                if let Some(pos) = self.extensions.iter().position(|e| e.id == id) {
-                    let ext = self.extensions.remove(pos);
-                    if !ext.native_id.is_empty() {
-                        if let Some(wv) = self.active_tab_id().and_then(|aid| self.tab_wvs.get(&aid)) {
-                            let _ = manage_webview_extension(wv, &ext.native_id, true, false);
-                        }
-                    }
+                if let Some(e) = self.extensions.iter_mut().find(|e| e.id == id) {
+                    e.removed = true;
+                    self.sync_all_extensions();
                     self.push_overlay_state();
                     self.save_all();
                     self.show_toast("Removed extension");
+                }
+            }
+            "openExtensionPage" => {
+                let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let options = msg.get("page").and_then(|v| v.as_str()) == Some("options");
+                let url = self
+                    .extensions
+                    .iter()
+                    .find(|e| e.id == id && e.enabled && !e.removed && !e.native_id.is_empty())
+                    .and_then(|e| {
+                        let page = if options { &e.options_page } else { &e.popup_page };
+                        page.as_ref().map(|p| format!("chrome-extension://{}/{p}", e.native_id))
+                    });
+                match url {
+                    Some(url) => {
+                        self.open_new_tab(&url, None, false, true);
+                    }
+                    None => self.show_toast("Open a web page first so the extension can load"),
                 }
             }
             "createProfile" => {
@@ -4797,7 +4843,14 @@ pub fn run(initial_url: Option<String>) {
     let downloads: Vec<crate::state::DownloadItem> = store::load_json("downloads.json");
     let hidden: HashMap<String, Vec<Veil>> = store::load_json("hidden.json");
     let site_styles: HashMap<String, String> = store::load_json("styles.json");
-    let extensions: Vec<ExtensionItem> = store::load_json("extensions.json");
+    let mut extensions: Vec<ExtensionItem> = store::load_json("extensions.json");
+    for e in extensions.iter_mut().filter(|e| !e.removed) {
+        if let Ok(info) = inspect_unpacked_extension(Path::new(&e.dir_path)) {
+            e.sites = info.sites;
+            e.popup_page = info.popup_page;
+            e.options_page = info.options_page;
+        }
+    }
     let browser_sources = Vec::new();
     let proxy_sources = proxy.clone();
     std::thread::spawn(move || {
@@ -4850,6 +4903,8 @@ pub fn run(initial_url: Option<String>) {
         .with_transparent(prefs.glass)
         .with_default_context_menus(false)
         .with_browser_accelerator_keys(false)
+        // Its own profile: web extensions must never run inside Sift's own UI.
+        .with_profile_name(UI_PROFILE)
         .with_custom_protocol("sift".into(), move |_, req| {
             let p = img_p1.read().ok().and_then(|g| g.clone());
             ui::handle_custom_protocol(req, p.as_deref())
@@ -5321,6 +5376,16 @@ pub fn run(initial_url: Option<String>) {
                     app.main_window.set_focus();
                     app.open_morph_omni("", true);
                 }
+                EngineEvent::ExtensionLoaded { item_id, result } => match result {
+                    Ok(native_id) => {
+                        if let Some(e) = app.extensions.iter_mut().find(|e| e.id == item_id) {
+                            e.native_id = native_id;
+                            app.push_overlay_state();
+                            app.save_all();
+                        }
+                    }
+                    Err(e) => app.show_toast(&format!("Extension failed to load: {e}")),
+                },
                 EngineEvent::ExtensionInstallDone {
                     ext_id,
                     name,
@@ -5333,17 +5398,11 @@ pub fn run(initial_url: Option<String>) {
                     if let Some(err) = error {
                         app.show_toast(&err);
                     } else if !dir_path.is_empty() {
-                        let native_id = app
-                            .active_tab_id()
-                            .and_then(|aid| app.tab_wvs.get(&aid))
-                            .and_then(|wv| {
-                                add_browser_extension_to_webview(wv, Path::new(&dir_path)).ok()
-                            })
-                            .unwrap_or_default();
-                        app.extensions.retain(|e| e.id != ext_id);
+                        let info = inspect_unpacked_extension(Path::new(&dir_path)).ok();
+                            app.extensions.retain(|e| e.id != ext_id);
                         app.extensions.push(ExtensionItem {
                             id: ext_id,
-                            native_id,
+                            native_id: String::new(),
                             name: name.clone(),
                             version,
                             description,
@@ -5352,10 +5411,15 @@ pub fn run(initial_url: Option<String>) {
                             enabled: true,
                             allow_private: false,
                             pinned: true,
+                            removed: false,
+                            sites: info.as_ref().map(|i| i.sites.clone()).unwrap_or_default(),
+                            popup_page: info.as_ref().and_then(|i| i.popup_page.clone()),
+                            options_page: info.as_ref().and_then(|i| i.options_page.clone()),
                         });
                         app.push_overlay_state();
                         app.save_all();
-                        app.show_toast(&format!("Installed extension {name}"));
+                            app.sync_all_extensions();
+                            app.show_toast(&format!("Installed extension {name}"));
                     }
                 }
                 EngineEvent::RevealStartup => app.reveal_window_once(),

@@ -4316,7 +4316,12 @@ function renderSettingsHtml(data, inTab) {
                       </div>
                     </div>
                     ${ext.description ? `<div class="s-row-detail">${esc(ext.description)}</div>` : ''}
-                    <div style="display:flex;gap:14px;margin-top:6px;font-size:11.5px;color:var(--muted)">
+                    <div class="s-row-detail">${!(ext.sites||[]).length ? 'Asks for no website access'
+                      : ext.sites.some(x => x === '<all_urls>' || x.includes('://*/')) ? 'Can run on all websites'
+                      : 'Can run on: ' + esc(ext.sites.slice(0, 4).join(', ')) + (ext.sites.length > 4 ? ` and ${ext.sites.length - 4} more` : '')}</div>
+                    <div style="display:flex;align-items:center;flex-wrap:wrap;gap:14px;margin-top:6px;font-size:11.5px;color:var(--muted)">
+                      ${ext.enabled && ext.popup_page ? `<button class="pill-btn" onclick="post({action:'openExtensionPage',id:${jsArg(ext.id)},page:'popup'})">Open</button>` : ''}
+                      ${ext.enabled && ext.options_page ? `<button class="pill-btn" onclick="post({action:'openExtensionPage',id:${jsArg(ext.id)},page:'options'})">Options</button>` : ''}
                       <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer">
                         <input type="checkbox" ${ext.allow_private?'checked':''} onchange="post({action:'toggleExtensionPrivate',id:${jsArg(ext.id)},allow:this.checked})"> Allow in private tabs
                       </label>
