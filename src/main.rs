@@ -3,6 +3,7 @@
 mod app;
 mod engine;
 mod extensions;
+mod popup;
 mod prefs;
 mod scripts;
 mod shield;

@@ -18,7 +18,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_SCROLLBAR_STYLE_FLUENT_OVERLAY, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
 };
 use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, BrowserExtensionEnableCompletedHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler, WindowCloseRequestedEventHandler, BrowserExtensionEnableCompletedHandler,
     BrowserExtensionRemoveCompletedHandler, CapturePreviewCompletedHandler,
     ContainsFullScreenElementChangedEventHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2EnvironmentCompletedHandler, FaviconChangedEventHandler,
@@ -73,9 +73,6 @@ pub enum PreviewPurpose {
     OverlayBackdrop(u64),
     TabThumbnail(String),
     SaveCapture { title: String },
-    VerifyFile(String),
-    RecordFrame { clip: String, idx: u32, t_ms: u64 },
-    RecordOverlay { clip: String, idx: u32, slot: u8, px: i32, py: i32 },
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -95,7 +92,10 @@ pub enum EngineEvent {
     OpenLinkInTab { url: String, space_id: String, background: bool },
     DownloadStarted { id: String, url: String, filename: String, save_path: String },
     DownloadFinished { url: String, path: Option<String>, success: bool },
-    PageMessage { raw: String },
+    PageMessage { tab_id: String, raw: String },
+    PopupOpened { url: String },
+    PopupNavigated { url: String },
+    PopupClosed,
     ChromeIpc { raw: String },
     Accelerator { vk: u16, ctrl: bool, shift: bool, alt: bool },
     PreviewReady { purpose: PreviewPurpose, png_bytes: Vec<u8> },
@@ -119,7 +119,6 @@ pub enum EngineEvent {
     RevealStartup,
     WakeTick,
     AnimTick(u64),
-    VerifyStep(u8),
 }
 
 #[derive(Debug)]
@@ -395,6 +394,23 @@ pub fn attach_accelerator_hook(
                         alt,
                     });
                 }
+                Ok(())
+            })),
+            &mut token,
+        );
+    }
+}
+
+/// Reports a popup's `window.close()`, which sign-in pages use when finished.
+pub fn attach_popup_close_hook(
+    webview: &WebView,
+    proxy: tao::event_loop::EventLoopProxy<EngineEvent>,
+) {
+    let mut token: i64 = 0;
+    unsafe {
+        let _ = webview.webview().add_WindowCloseRequested(
+            &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+                let _ = proxy.send_event(EngineEvent::PopupClosed);
                 Ok(())
             })),
             &mut token,

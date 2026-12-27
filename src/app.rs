@@ -29,8 +29,8 @@ use crate::engine::{
     apply_dwm_window_style, attach_accelerator_hook,
     attach_tab_com_hooks, bring_webview_to_front, capture_preview_async, create_shared_environment,
     encode_png_data_url, fetch_rss_feed_async, fetch_suggestions_async, go_back, go_forward,
-    inspect_unpacked_extension, install_extension_from_store_async, sync_profile_extensions,
-    query_renderer_memory_mb, query_total_tree_memory_mb, query_webview_favicon, reload,
+    inspect_unpacked_extension, install_extension_from_store_async, sync_profile_extensions, attach_popup_close_hook,
+    query_renderer_memory_mb, query_webview_favicon, reload,
     set_chrome_transparent, set_low_memory, set_muted, set_preferred_color_scheme,
     set_window_class_bg, set_zoom, stop_loading, trim_process_tree_working_set, EngineEvent,
     FilterContext, PreviewPurpose,
@@ -50,9 +50,15 @@ use crate::store;
 use crate::ui;
 
 use crate::extensions::Wanted;
+use crate::popup::is_sign_in_popup;
+use std::cell::RefCell;
+use std::num::NonZeroIsize;
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
+use wry::raw_window_handle::{HandleError, HasWindowHandle, Win32WindowHandle, WindowHandle};
 
 const PRIVATE_PROFILE: &str = "sift_private";
 const UI_PROFILE: &str = "sift_ui";
+const PEEK_ID: &str = "sift-peek";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingPreview {
@@ -122,13 +128,6 @@ struct App {
     theme_image_shared: Arc<RwLock<Option<String>>>,
     window_revealed: bool,
     last_ram_trim_ts: i64,
-    verify_dir: Option<PathBuf>,
-    verify_log: Vec<Value>,
-    record_dir: Option<PathBuf>,
-    record_clip: String,
-    record_active: bool,
-    record_start: std::time::Instant,
-    record_timestamps: Vec<(u32, u64)>,
 }
 
 impl App {
@@ -550,8 +549,10 @@ impl App {
         let site_css = self.site_css_for(host.as_deref());
         let dusk_active = self.is_dusk_active(host.as_deref());
 
+        // Only Sift's injected script knows this, so pages cannot forge messages.
+        let message_key = Uuid::new_v4().simple().to_string();
         let init_js = scripts::build_page_init_script(
-            &tab.id,
+            &message_key,
             &shield_css,
             yt_block,
             &curtain_css,
@@ -576,6 +577,24 @@ impl App {
         let ask_save = self.prefs.asks_where_to_save;
         let proxy_dl1 = self.proxy.clone();
         let proxy_dl2 = self.proxy.clone();
+
+        let profile_name = if tab.private {
+            PRIVATE_PROFILE.to_string()
+        } else {
+            let prof_id = if space.profile_id.is_empty() {
+                &self.session.active_profile_id
+            } else {
+                &space.profile_id
+            };
+            self.profile_by_id(prof_id).webview_profile_name()
+        };
+        let popup_host = PopupHost {
+            window: self.main_window.hwnd(),
+            private: tab.private,
+            profile_name: profile_name.clone(),
+            filter_ctx: self.filter_ctx.clone(),
+            proxy: self.proxy.clone(),
+        };
 
         let mut builder = WebViewBuilder::new()
             .with_environment(self.env.clone())
@@ -606,17 +625,17 @@ impl App {
                 }
                 true
             })
-            .with_new_window_req_handler(move |url, _features| {
-                let lower = url.to_ascii_lowercase();
-                if lower.contains("accounts.google.com")
-                    || lower.contains("accounts.youtube.com")
-                    || lower.contains("/oauth")
-                    || lower.contains("oauth2")
-                    || lower.contains("login.microsoftonline.com")
-                    || lower.contains("appleid.apple.com")
-                    || lower.contains("github.com/login")
-                {
-                    return NewWindowResponse::Allow;
+            .with_new_window_req_handler(move |url, features| {
+                if is_sign_in_popup(&url) {
+                    // Sift builds the popup so it gets the same protection as
+                    // a tab. If that fails it stays closed.
+                    return match build_popup(&popup_host, features.opener.environment) {
+                        Some(webview) => {
+                            let _ = popup_host.proxy.send_event(EngineEvent::PopupOpened { url });
+                            NewWindowResponse::Create { webview }
+                        }
+                        None => NewWindowResponse::Deny,
+                    };
                 }
                 let _ = proxy_nw.send_event(EngineEvent::OpenLinkInTab {
                     url,
@@ -659,25 +678,19 @@ impl App {
                 });
             })
             .with_ipc_handler(move |req| {
-                let _ = proxy_ipc.send_event(EngineEvent::PageMessage {
-                    raw: req.body().clone(),
-                });
-                let _ = &tid_ipc;
+                if let Some(raw) = unwrap_page_message(req.body(), &message_key) {
+                    let _ = proxy_ipc.send_event(EngineEvent::PageMessage {
+                        tab_id: tid_ipc.clone(),
+                        raw,
+                    });
+                }
             });
 
-        if tab.private {
-            // A separate profile name, so turning an extension off for private
-            // tabs can never turn it off for normal ones.
-            builder = builder.with_incognito(true).with_profile_name(PRIVATE_PROFILE);
-        } else {
-            let prof_id = if space.profile_id.is_empty() {
-                &self.session.active_profile_id
-            } else {
-                &space.profile_id
-            };
-            let prof_name = self.profile_by_id(prof_id).webview_profile_name();
-            builder = builder.with_profile_name(&prof_name);
-        }
+        // Private tabs use their own profile name, so turning an extension off
+        // for them can never turn it off for normal tabs.
+        builder = builder
+            .with_incognito(tab.private)
+            .with_profile_name(&profile_name);
 
         if let Ok(mut ctx) = self.filter_ctx.write() {
             ctx.tab_urls.insert(tab.id.clone(), tab.url.clone());
@@ -1142,6 +1155,7 @@ impl App {
         let py = cy + 14.0 + 36.0;
         let ph = (ch - 72.0).max(180.0);
         let proxy_nw = self.proxy.clone();
+        let filter_peek = self.filter_ctx.clone();
         let sid = self.active_space_id();
         let private = self.active_tab().is_some_and(|t| t.private);
         let profile_name = if private {
@@ -1166,6 +1180,12 @@ impl App {
             .with_url(url)
             .with_incognito(private)
             .with_profile_name(&profile_name)
+            .with_navigation_handler(move |u| {
+                if let Ok(mut ctx) = filter_peek.write() {
+                    ctx.tab_urls.insert(PEEK_ID.into(), u);
+                }
+                true
+            })
             .with_new_window_req_handler(move |u, _| {
                 let _ = proxy_nw.send_event(EngineEvent::OpenLinkInTab {
                     url: u,
@@ -1176,12 +1196,27 @@ impl App {
             })
             .build_as_child(&self.main_window)
         {
-            attach_accelerator_hook(&pwv, self.proxy.clone());
+            if let Ok(mut ctx) = self.filter_ctx.write() {
+                ctx.tab_urls.insert(PEEK_ID.into(), url.to_string());
+            }
+            attach_tab_com_hooks(PEEK_ID.into(), &pwv, &self.env, self.filter_ctx.clone(), self.proxy.clone());
             let look = if self.effective_dark() { Look::Dark } else { Look::Light };
             set_preferred_color_scheme(&pwv, look);
             self.sync_extensions(&pwv, private);
             self.peek_wv = Some(pwv);
         }
+        self.layout_webviews();
+        self.push_chrome_state();
+    }
+
+    /// Shows a sign-in popup in the Peek panel.
+    fn show_popup(&mut self, url: String) {
+        let Some(popup) = PENDING_POPUP.with(|p| p.borrow_mut().take()) else { return };
+        self.close_peek();
+        let look = if self.effective_dark() { Look::Dark } else { Look::Light };
+        set_preferred_color_scheme(&popup, look);
+        self.peek_url = Some(url);
+        self.peek_wv = Some(popup);
         self.layout_webviews();
         self.push_chrome_state();
     }
@@ -1896,18 +1931,9 @@ impl App {
                         fetch_rss_feed_async(f.id.clone(), feed.clone(), self.proxy.clone());
                     }
                 }
-                if self.verify_dir.is_some() {
-                    let is_shot = std::env::args().nth(1).is_some_and(|a| a.starts_with("--shot="));
-                    self.schedule_verify(if is_shot { 90 } else { 1 }, 600);
-                } else if self.record_dir.is_some() {
-                    self.schedule_verify(100, 400);
-                }
             }
             "firstPaintReady" => {
                 self.reveal_window_once();
-            }
-            "verifyReport" => {
-                self.verify_log.push(msg.clone());
             }
             "finishWelcome" => {
                 self.prefs.welcomed = true;
@@ -3836,17 +3862,14 @@ impl App {
         self.save_all();
     }
 
-    fn handle_page_message(&mut self, raw: &str) {
+    fn handle_page_message(&mut self, tab_id: &str, raw: &str) {
         let Ok(mut msg) = serde_json::from_str::<Value>(raw) else { return };
         let kind = msg.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let tab_id = msg.get("tabId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let tab_id = tab_id.to_string();
+        if let Some(obj) = msg.as_object_mut() {
+            obj.insert("tabId".into(), json!(tab_id));
+        }
         match kind.as_str() {
-            "shortcut" => {
-                let k = msg.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                let sh = msg.get("shift").and_then(|v| v.as_bool()).unwrap_or(false);
-                let al = msg.get("alt").and_then(|v| v.as_bool()).unwrap_or(false);
-                self.handle_shortcut(k, sh, al);
-            }
             "escapePressed" => self.handle_escape(),
             "hoverLink" => {
                 let url = msg.get("url").and_then(|v| v.as_str()).unwrap_or("");
@@ -4070,678 +4093,65 @@ impl App {
         }
         self.trim_ram_if_idle(false);
     }
-    fn schedule_verify(&self, stage: u8, delay_ms: u64) {
-        let proxy = self.proxy.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(delay_ms));
-            let _ = proxy.send_event(EngineEvent::VerifyStep(stage));
-        });
-    }
+}
 
-    fn run_verify_step(&mut self, stage: u8) {
-        if stage >= 100 {
-            self.run_record_step(stage);
-            return;
-        }
-        let Some(dir) = self.verify_dir.clone() else { return };
-        let cap = |wv: &WebView, name: &str| {
-            let p = dir.join(name).to_string_lossy().to_string();
-            capture_preview_async(wv, self.proxy.clone(), PreviewPurpose::VerifyFile(p));
-        };
-        match stage {
-            1 => {
-                // Page 1 of 4-page Welcome rendered INSIDE browser workspace (NO popup modal!) + Traffic Lights + Zero Emojis
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    (function(){
-                      const tl = document.querySelectorAll('#side-win-slot .tl');
-                      const reds = getComputedStyle(tl[0] || document.body).backgroundColor;
-                      const yellows = getComputedStyle(tl[1] || document.body).backgroundColor;
-                      const greens = getComputedStyle(tl[2] || document.body).backgroundColor;
-                      const wc = document.querySelector('#internal-page .welcome-card');
-                      const r = wc ? wc.getBoundingClientRect() : {width:0,height:0};
-                      const bd = document.getElementById('overlay-backdrop');
-                      const hasMotion = typeof window.Motion === 'object' && typeof window.Motion.animate === 'function';
-                      const txt = document.body.innerText || '';
-                      let emojiCount = 0;
-                      for (const ch of txt) {
-                        const cp = ch.codePointAt(0);
-                        if (cp >= 0x2600) emojiCount++;
-                      }
-                      const rectOf = (id) => { const e = document.getElementById(id); if (!e) return null; const q = e.getBoundingClientRect(); return {x:Math.round(q.x),y:Math.round(q.y),w:Math.round(q.width),h:Math.round(q.height)}; };
-                      const elAt = (x,y) => { const e = document.elementFromPoint(x,y); return e ? (e.tagName + '#' + e.id + '.' + e.className) : 'null'; };
-                      window.chrome.webview.postMessage(JSON.stringify({
-                        action:'verifyReport', stage:'welcome_p1',
-                        tlCount: tl.length, tlColors:[reds, yellows, greens],
-                        welcomeInTab: !!wc,
-                        popupModalShown: !!(bd && bd.classList.contains('shown')),
-                        hasMotionLib: hasMotion,
-                        welcomeRect: {w: Math.round(r.width), h: Math.round(r.height)},
-                        domEmojiCount: emojiCount,
-                        appCls: document.getElementById('app').className,
-                        rects: { ts: rectOf('top-strip'), sb: rectOf('sidebar'), sw: rectOf('stage-wrap'), cs: rectOf('card-shell') },
-                        hitTop: elAt(200, 20), hitMid: elAt(400, 200)
-                      }));
-                    })();
-                "#);
-                cap(&self.chrome_wv, "01_welcome_p1.png");
-                self.schedule_verify(2, 500);
-            }
-            2 => {
-                // Advance to Welcome Page 3 ("Two ways to hold it" + Wireframe cards + Set Up Like Arc)
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    welcomeStep = 2;
-                    if (STATE) renderInternalWorkspace('welcome', STATE);
-                "#);
-                self.schedule_verify(3, 450);
-            }
-            3 => {
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    (function(){
-                      const cards = document.querySelectorAll('#internal-page .wire-card').length;
-                      const wcSegs = Array.from(document.querySelectorAll('#internal-page .seg button')).filter(b => b.textContent === 'Mac' || b.textContent === 'Windows').length;
-                      window.chrome.webview.postMessage(JSON.stringify({
-                        action:'verifyReport', stage:'welcome_p3',
-                        wireCards: cards,
-                        windowControlChoices: wcSegs
-                      }));
-                    })();
-                "#);
-                cap(&self.chrome_wv, "02_welcome_p3.png");
-                self.schedule_verify(4, 450);
-            }
-            4 => {
-                // Finish Welcome -> Blank Home with Painting canvas + Glass + SmoothUI FaviconSearch + hover X
-                self.prefs.welcomed = true;
-                self.prefs.onboard_rev = crate::prefs::CURRENT_ONBOARD_REV;
-                self.prefs.glass = true;
-                self.prefs.home_theme = crate::prefs::HomeThemeKind::Painting;
-                self.prefs.home_tuning.painting_preset = "lilies".into();
-                let welcome_ids: Vec<String> = self
-                    .session
-                    .tabs
-                    .iter()
-                    .filter(|t| t.url.starts_with("sift://welcome"))
-                    .map(|t| t.id.clone())
-                    .collect();
-                for wid in welcome_ids {
-                    self.navigate_tab(&wid, "");
-                }
-                self.history.insert(
-                    0,
-                    HistoryEntry {
-                        title: "Example Search Query".into(),
-                        url: "https://www.google.com/search?q=sift+browser".into(),
-                        visited_at: Utc::now(),
-                        visits: 2,
-                    },
-                );
-                self.history.insert(
-                    1,
-                    HistoryEntry {
-                        title: "Gmail Sign In".into(),
-                        url: "https://accounts.google.com/signin".into(),
-                        visited_at: Utc::now(),
-                        visits: 1,
-                    },
-                );
-                apply_dwm_window_style(&self.main_window, self.effective_dark(), true);
-                set_chrome_transparent(&self.chrome_wv, true, self.effective_dark());
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(5, 550);
-            }
-            5 => {
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    (function(){
-                      const hi = document.getElementById('home-input');
-                      if (hi) { hi.focus(); hi.value = 'g'; }
-                      post({action:'querySuggestions', target:'home', query:'g'});
-                      setTimeout(function(){
-                        const hc = document.getElementById('home-canvas');
-                        const sugs = document.querySelectorAll('#home-suggestions .sug-del').length;
-                        const marks = document.querySelectorAll('#home-suggestions mark').length;
-                        window.chrome.webview.postMessage(JSON.stringify({
-                          action:'verifyReport', stage:'glass_home_history',
-                          homeShown: !!(hc && hc.classList.contains('shown')),
-                          glassActive: document.getElementById('app').classList.contains('glass-mode'),
-                          historyDeleteBtnCount: sugs,
-                          highlightedMarkCount: marks
-                        }));
-                      }, 180);
-                    })();
-                "#);
-                cap(&self.chrome_wv, "03_glass_home_history.png");
-                self.schedule_verify(6, 550);
-            }
-            6 => {
-                // Open VS Code-style Settings workspace tab -> Appearance, then test Item-Level Search ("accent")
-                self.open_settings_section("appearance");
-                self.schedule_verify(7, 500);
-            }
-            7 => {
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    (function(){
-                      const ip = document.getElementById('internal-page');
-                      const sc = ip ? ip.querySelector('.s-content') : null;
-                      if (sc) sc.scrollTop = 240;
-                      const beforeScroll = sc ? sc.scrollTop : 0;
-                      togglePref('roomy_tabs', !STATE.prefs.roomy_tabs);
-                      setTimeout(function(){
-                        const scAfter = document.querySelector('#internal-page .s-content');
-                        const afterScroll = scAfter ? scAfter.scrollTop : -1;
-                        togglePref('roomy_tabs', false);
-                        const rails = ip ? ip.querySelectorAll('.s-nav-row').length : 0;
-                        const txt = ip ? (ip.innerText || '') : '';
-                        let emojiCount = 0;
-                        for (const ch of txt) { if (ch.codePointAt(0) >= 0x2600) emojiCount++; }
-                        settingsQuery = 'accent';
-                        refreshSettingsView();
-                        const filteredRows = ip ? ip.querySelectorAll('.s-content .s-row').length : 0;
-                        window.chrome.webview.postMessage(JSON.stringify({
-                          action:'verifyReport', stage:'settings_workspace_search',
-                          internalShown: !!(ip && ip.classList.contains('shown')),
-                          sectionCount: rails,
-                          settingsEmojiCount: emojiCount,
-                          settingsScrollBefore: beforeScroll,
-                          settingsScrollAfter: afterScroll,
-                          filteredAccentRowCount: filteredRows,
-                          hasAiOrDevText: /\b(DevTools|WebView2|DPAPI|CRX3|ChatGPT|OpenRouter)\b/i.test(txt)
-                        }));
-                      }, 220);
-                    })();
-                "#);
-                cap(&self.chrome_wv, "04_settings_search.png");
-                self.schedule_verify(8, 650);
-            }
-            8 => {
-                // Clear Settings Search and inspect Spaces & Accounts (Gmail Sign-In + Create Account + Profiles)
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    settingsQuery = '';
-                    settingsPage = 'spaces';
-                    refreshSettingsView();
-                "#);
-                self.schedule_verify(9, 450);
-            }
-            9 => {
-                cap(&self.chrome_wv, "05_settings_spaces_accounts.png");
-                self.schedule_verify(10, 450);
-            }
-            10 => {
-                // Navigate to live login page + open inline Site Strip + test Clean Context Menu
-                self.site_strip_open = true;
-                let html_page = "data:text/html;charset=utf-8,%3C!doctype%20html%3E%3Chtml%3E%3Cbody%20style='font-family:sans-serif;padding:48px;background:%23fafafa;color:%23222'%3E%3Ch1%3ESift%20Browser%20Verification%3C/h1%3E%3Cform%3E%3Cinput%20type='email'%20placeholder='Email'%20style='padding:8px;width:260px'%3E%3Cbr%3E%3Cbr%3E%3Cinput%20type='password'%20placeholder='Password'%20style='padding:8px;width:260px'%3E%3C/form%3E%3Carticle%3E%3Cp%3ESift%20runs%20quietly%20on%20Windows%20with%20minimal%20memory%20and%20Search%20calmness.%3C/p%3E%3C/article%3E%3C/body%3E%3C/html%3E";
-                if let Some(aid) = self.active_tab_id() {
-                    self.navigate_tab(&aid, html_page);
-                }
-                self.schedule_verify(11, 1000);
-            }
-            11 => {
-                // Verify inline site strip visible + focus email input
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    (function(){
-                      const st = document.getElementById('site-strip');
-                      window.chrome.webview.postMessage(JSON.stringify({
-                        action:'verifyReport', stage:'inline_site_strip',
-                        siteStripShown: !!(st && st.classList.contains('shown'))
-                      }));
-                    })();
-                "#);
-                if let Some(aid) = self.active_tab_id() {
-                    if let Some(wv) = self.tab_wvs.get(&aid) {
-                        let _ = wv.evaluate_script(r#"
-                            var inp = document.querySelector('input[type="email"]');
-                            if (inp) { inp.focus(); }
-                        "#);
-                    }
-                }
-                self.schedule_verify(13, 450);
-            }
-            13 => {
-                if let Some(aid) = self.active_tab_id() {
-                    if let Some(wv) = self.tab_wvs.get(&aid) {
-                        let _ = wv.evaluate_script(r#"
-                            document.body.dispatchEvent(new MouseEvent('contextmenu', {
-                                bubbles: true, cancelable: true, clientX: 280, clientY: 180
-                            }));
-                        "#);
-                    }
-                }
-                self.schedule_verify(14, 650);
-            }
-            14 => {
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    (function(){
-                      const m = document.getElementById('ctx-menu');
-                      window.chrome.webview.postMessage(JSON.stringify({
-                        action:'verifyReport', stage:'page_ctx',
-                        ctxShown: m.classList.contains('shown'),
-                        itemCount: m.querySelectorAll('.ctx-item').length,
-                        hasInspect: (m.innerText || '').includes('Inspect Element'),
-                        hasSnap: document.getElementById('card-snap').style.display === 'block'
-                      }));
-                    })();
-                "#);
-                cap(&self.chrome_wv, "07_page_ctx.png");
-                self.schedule_verify(15, 500);
-            }
-            15 => {
-                // Fold sidebar cleanly to icons rail (Search 1/6 screenshot: vertical stack of traffic lights + icons!)
-                self.handle_escape();
-                self.site_strip_open = false;
-                self.prefs.fold_to_icons = true;
-                if !self.prefs.sidebar_folded {
-                    self.toggle_sidebar_animated();
-                }
-                self.schedule_verify(16, 450);
-            }
-            16 => {
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    (function(){
-                      const sb = document.getElementById('sidebar');
-                      const sbRect = sb ? sb.getBoundingClientRect() : null;
-                      const visibleSections = Array.from(document.querySelectorAll('#sidebar .section-bar')).filter(el => getComputedStyle(el).display !== 'none').length;
-                      const tabRows = Array.from(document.querySelectorAll('#sidebar .tab-row'));
-                      const clippedTabs = sbRect ? tabRows.filter(el => {
-                        const r = el.getBoundingClientRect();
-                        return r.width > 0 && (r.left < sbRect.left - 1 || r.right > sbRect.right + 1);
-                      }).length : -1;
-                      window.chrome.webview.postMessage(JSON.stringify({
-                        action:'verifyReport', stage:'folded_icons_rail',
-                        iconsOnlyActive: !!(sb && sb.classList.contains('icons-only')),
-                        visibleSectionBars: visibleSections,
-                        clippedTabRows: clippedTabs
-                      }));
-                    })();
-                "#);
-                cap(&self.chrome_wv, "08_folded_sidebar.png");
-                self.schedule_verify(17, 450);
-            }
-            17 => {
-                // Verify duplicate blank New Tabs, Middle-click tab close, and Windows button mode
-                let start_tabs = self.session.tabs.len();
-                self.open_new_tab("", None, false, true);
-                let after_first_blank = self.session.tabs.len();
-                self.open_new_tab("", None, false, true);
-                let after_dup_blank = self.session.tabs.len();
-                self.prefs.tabs_layout = TabsLayout::Top;
-                self.prefs.window_controls = WindowControlsStyle::Windows;
-                self.prefs.sidebar_folded = false;
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.verify_log.push(json!({
-                    "stage": "new_tab_duplication",
-                    "startTabs": start_tabs,
-                    "afterFirstBlank": after_first_blank,
-                    "afterSecondBlank": after_dup_blank,
-                }));
-                self.schedule_verify(18, 450);
-            }
-            18 => {
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    (function(){
-                      const wcBtns = document.querySelectorAll('#top-win-right .wc-btn').length;
-                      const beforeMid = STATE ? STATE.tabs.length : 0;
-                      const tabs = document.querySelectorAll('#top-tabs-row .top-tab[data-tab-id]');
-                      const target = tabs[tabs.length - 1];
-                      if (target) {
-                        target.dispatchEvent(new MouseEvent('auxclick', { button: 1, bubbles: true, cancelable: true }));
-                      }
-                      setTimeout(function(){
-                        const afterMid = STATE ? STATE.tabs.length : 0;
-                        window.chrome.webview.postMessage(JSON.stringify({
-                          action:'verifyReport', stage:'win_controls_and_middle_close',
-                          topWinBtnsRight: wcBtns,
-                          tabsBeforeMiddleClick: beforeMid,
-                          tabsAfterMiddleClick: afterMid
-                        }));
-                      }, 220);
-                    })();
-                "#);
-                cap(&self.chrome_wv, "09_top_windows_buttons.png");
-                self.schedule_verify(19, 600);
-            }
-            19 => {
-                let (tree_mb, tree_procs) = query_total_tree_memory_mb(Some(&self.chrome_wv));
-                let report = json!({
-                    "tabsCount": self.session.tabs.len(),
-                    "downloadsCount": self.downloads.len(),
-                    "profilesCount": self.session.profiles.len(),
-                    "treeMemoryMb": (tree_mb * 10.0).round() / 10.0,
-                    "treeProcessCount": tree_procs,
-                    "steps": self.verify_log,
-                });
-                let _ = std::fs::write(
-                    dir.join("verify_report.json"),
-                    serde_json::to_string_pretty(&report).unwrap_or_default(),
-                );
-                std::process::exit(0);
-            }
-            90 => {
-                self.prefs.welcomed = true;
-                self.prefs.onboard_rev = crate::prefs::CURRENT_ONBOARD_REV;
-                self.prefs.glass = true;
-                self.prefs.home_theme = crate::prefs::HomeThemeKind::Off;
-                self.prefs.tabs_layout = TabsLayout::Left;
-                self.prefs.window_controls = WindowControlsStyle::Mac;
-                if let Some(aid) = self.active_tab_id() {
-                    self.navigate_tab(&aid, "");
-                }
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(91, 450);
-            }
-            91 => {
-                let p = dir.join("screenshot.png").to_string_lossy().to_string();
-                capture_preview_async(&self.chrome_wv, self.proxy.clone(), PreviewPurpose::VerifyFile(p));
-                self.schedule_verify(92, 450);
-            }
-            92 => {
-                std::process::exit(0);
-            }
-            _ => {}
-        }
+/// Accepts a message only if it carries the key given to that tab's script.
+fn unwrap_page_message(body: &str, key: &str) -> Option<String> {
+    let mut envelope: Value = serde_json::from_str(body).ok()?;
+    if envelope.get("key")?.as_str()? != key {
+        return None;
+    }
+    Some(envelope.get_mut("msg")?.take().to_string())
+}
+
+/// What a tab's popup handler needs; it runs outside `App`.
+struct PopupHost {
+    window: isize,
+    private: bool,
+    profile_name: String,
+    filter_ctx: Arc<RwLock<FilterContext>>,
+    proxy: tao::event_loop::EventLoopProxy<EngineEvent>,
+}
+
+impl HasWindowHandle for PopupHost {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        let hwnd = NonZeroIsize::new(self.window).ok_or(HandleError::Unavailable)?;
+        // SAFETY: the main window outlives every tab webview and its handlers.
+        Ok(unsafe { WindowHandle::borrow_raw(Win32WindowHandle::new(hwnd).into()) })
     }
 }
 
-impl App {
-    fn stage_visible_overlays(&self) -> Vec<(&WebView, u8, i32, i32)> {
-        let mut out = Vec::new();
-        let sf = self.main_window.scale_factor();
-        let (cx, cy, cw, _ch) = self.card_logical_rect();
-        if let Some(pwv) = &self.peek_wv {
-            if self.overlay_mode.is_none() && !self.page_ctx_open {
-                let pw = (cw * 0.82).max(240.0);
-                let px = ((cx + (cw - pw) * 0.5) * sf).round() as i32;
-                let py = ((cy + 14.0 + 36.0) * sf).round() as i32;
-                out.push((pwv, 2, px, py));
-                return out;
-            }
-        }
-        let chrome_covers = self.overlay_mode.is_some()
-            || self.page_ctx_open
-            || self.peek_wv.is_some()
-            || (self.morph_omni_open && self.morph_snap_ready);
-        if chrome_covers {
-            return out;
-        }
-        let Some(aid) = self.active_tab_id() else { return out };
-        let space_id = self.active_space_id();
-        let split = self.session.splits.iter().find(|s| {
-            s.space_id == space_id && (s.left_id == aid || s.right_id == aid)
-        }).cloned();
-        if let Some(sp) = split {
-            let ratio = self.pending_split_ratio.unwrap_or(sp.ratio).clamp(0.2, 0.8);
-            let left_w = (cw * ratio - 5.0).max(20.0);
-            let right_x = cx + left_w + 10.0;
-            if let Some(wv) = self.tab_wvs.get(&sp.left_id) {
-                out.push((wv, 0, (cx * sf).round() as i32, (cy * sf).round() as i32));
-            }
-            if let Some(wv) = self.tab_wvs.get(&sp.right_id) {
-                out.push((wv, 1, (right_x * sf).round() as i32, (cy * sf).round() as i32));
-            }
-        } else if let Some(wv) = self.tab_wvs.get(&aid) {
-            out.push((wv, 0, (cx * sf).round() as i32, (cy * sf).round() as i32));
-        }
-        out
-    }
+thread_local! {
+    /// A popup built by a handler, waiting for `App` to take ownership.
+    static PENDING_POPUP: RefCell<Option<WebView>> = const { RefCell::new(None) };
+}
 
-    fn capture_record_pair(&self, clip: String, idx: u32, t_ms: u64) {
-        capture_preview_async(
-            &self.chrome_wv,
-            self.proxy.clone(),
-            PreviewPurpose::RecordFrame { clip: clip.clone(), idx, t_ms },
-        );
-        for (wv, slot, px, py) in self.stage_visible_overlays() {
-            capture_preview_async(
-                wv,
-                self.proxy.clone(),
-                PreviewPurpose::RecordOverlay { clip: clip.clone(), idx, slot, px, py },
-            );
-        }
-    }
-
-    fn start_record_clip(&mut self, clip: &str) {
-        if let Some(dir) = &self.record_dir {
-            let cdir = dir.join(clip);
-            let _ = std::fs::create_dir_all(&cdir);
-            self.record_clip = clip.to_string();
-            self.record_active = true;
-            self.record_start = std::time::Instant::now();
-            self.record_timestamps.clear();
-            self.capture_record_pair(self.record_clip.clone(), 1, 0);
-        }
-    }
-
-    fn finish_record_clip(&mut self) {
-        self.record_active = false;
-        let Some(dir) = &self.record_dir else { return };
-        if self.record_clip.is_empty() || self.record_timestamps.is_empty() {
-            return;
-        }
-        let mut sorted = self.record_timestamps.clone();
-        sorted.sort_by_key(|(idx, _)| *idx);
-        let cdir = dir.join(&self.record_clip);
-        let mut concat = String::new();
-        for w in sorted.windows(2) {
-            let (idx, t0) = w[0];
-            let (_, t1) = w[1];
-            let dur = ((t1.saturating_sub(t0)).max(16) as f64) / 1000.0;
-            concat.push_str(&format!("file 'f_{idx:05}.png'\nduration {dur:.4}\n"));
-        }
-        if let Some(&(last_idx, _)) = sorted.last() {
-            concat.push_str(&format!("file 'f_{last_idx:05}.png'\nduration 0.1500\n"));
-            concat.push_str(&format!("file 'f_{last_idx:05}.png'\n"));
-        }
-        let _ = std::fs::write(cdir.join("frames.txt"), concat);
-    }
-
-    fn run_record_step(&mut self, stage: u8) {
-        match stage {
-            // Clip 2: Command Bar (Ctrl+K) + slow typing + real favicons + navigate to clean page (2.5s holds)
-            100 => {
-                self.prefs.welcomed = true;
-                self.prefs.onboard_rev = crate::prefs::CURRENT_ONBOARD_REV;
-                self.prefs.glass = true;
-                self.prefs.tabs_layout = TabsLayout::Left;
-                self.prefs.window_controls = WindowControlsStyle::Mac;
-                self.prefs.home_theme = crate::prefs::HomeThemeKind::Painting;
-                self.prefs.home_tuning.painting_preset = "lilies".into();
-                self.history.insert(0, HistoryEntry { title: "GitHub — Build software better".into(), url: "https://github.com/explore".into(), visited_at: Utc::now(), visits: 5 });
-                self.history.insert(1, HistoryEntry { title: "GitHub Docs — Getting started".into(), url: "https://docs.github.com/".into(), visited_at: Utc::now(), visits: 3 });
-                self.history.insert(2, HistoryEntry { title: "Google Search".into(), url: "https://www.google.com/".into(), visited_at: Utc::now(), visits: 2 });
-                if let Some(aid) = self.active_tab_id() {
-                    self.navigate_tab(&aid, "");
-                }
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(101, 400);
+/// Creates the webview for a sign-in popup. It keeps the opener's environment
+/// and profile, which `window.opener` needs, and gets the Shield but no
+/// message channel.
+fn build_popup(host: &PopupHost, env: ICoreWebView2Environment) -> Option<ICoreWebView2> {
+    let filter_nav = host.filter_ctx.clone();
+    let proxy_nav = host.proxy.clone();
+    let popup = WebViewBuilder::new()
+        .with_environment(env.clone())
+        .with_incognito(host.private)
+        .with_profile_name(&host.profile_name)
+        .with_bounds(App::make_rect(0.0, 0.0, 480.0, 640.0))
+        .with_browser_accelerator_keys(false)
+        .with_navigation_handler(move |url| {
+            if let Ok(mut ctx) = filter_nav.write() {
+                ctx.tab_urls.insert(PEEK_ID.into(), url.clone());
             }
-            101 => {
-                self.start_record_clip("02_command_bar");
-                self.schedule_verify(102, 2500);
-            }
-            102 => {
-                let _ = self.chrome_wv.evaluate_script("const hi=document.getElementById('home-input'); if(hi){hi.focus();hi.value='g';} post({action:'querySuggestions',target:'home',query:'g'});");
-                self.schedule_verify(103, 500);
-            }
-            103 => {
-                let _ = self.chrome_wv.evaluate_script("const hi=document.getElementById('home-input'); if(hi){hi.focus();hi.value='gi';} post({action:'querySuggestions',target:'home',query:'gi'});");
-                self.schedule_verify(104, 500);
-            }
-            104 => {
-                let _ = self.chrome_wv.evaluate_script("const hi=document.getElementById('home-input'); if(hi){hi.focus();hi.value='git';} post({action:'querySuggestions',target:'home',query:'git'});");
-                self.schedule_verify(105, 500);
-            }
-            105 => {
-                let _ = self.chrome_wv.evaluate_script("const hi=document.getElementById('home-input'); if(hi){hi.focus();hi.value='github';} post({action:'querySuggestions',target:'home',query:'github'});");
-                self.schedule_verify(106, 2800);
-            }
-            106 => {
-                if let Some(aid) = self.active_tab_id() {
-                    self.navigate_tab(&aid, "data:text/html;charset=utf-8,%3C!doctype%20html%3E%3Chtml%3E%3Cbody%20style='margin:0;font-family:Segoe%20UI,sans-serif;background:%23121316;color:%23f4f4f6;padding:64px%2080px'%3E%3Cdiv%20style='max-width:760px;margin:0%20auto'%3E%3Cdiv%20style='font-size:13px;color:%2360a5fa;font-weight:600;letter-spacing:.06em;text-transform:uppercase'%3EExplore%20Repositories%3C/div%3E%3Ch1%20style='font-size:40px;margin:10px%200%2016px'%3ESift%20Browser%20Demo%20Page%3C/h1%3E%3Cp%20style='font-size:17px;line-height:1.65;color:%23a1a1aa'%3EClean,%20fast%20navigation%20with%20zero%20clutter%20and%20native%20Windows%2011%20Mica%20chrome.%3C/p%3E%3C/div%3E%3C/body%3E%3C/html%3E");
-                }
-                self.schedule_verify(107, 2700);
-            }
-            107 => {
-                self.finish_record_clip();
-                // Clip 3: Morphing Layouts (Left -> Right -> Top -> Icons -> Windows buttons -> Mac buttons, 2.5s holds)
-                self.prefs.home_theme = crate::prefs::HomeThemeKind::Gradient;
-                self.prefs.home_tuning.gradient_a = "#E9B8A0".into();
-                self.prefs.home_tuning.gradient_b = "#8E86B8".into();
-                self.prefs.home_tuning.angle = 150.0;
-                self.prefs.tabs_layout = TabsLayout::Left;
-                self.prefs.window_controls = WindowControlsStyle::Mac;
-                if let Some(aid) = self.active_tab_id() {
-                    self.navigate_tab(&aid, "");
-                }
-                self.open_internal_tab("sift://bookmarks");
-                self.open_new_tab("", None, false, true);
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(108, 500);
-            }
-            108 => {
-                self.start_record_clip("03_morphing_layouts");
-                self.schedule_verify(109, 2500);
-            }
-            109 => {
-                self.prefs.tabs_layout = TabsLayout::Right;
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(110, 2600);
-            }
-            110 => {
-                self.prefs.tabs_layout = TabsLayout::Top;
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(111, 2600);
-            }
-            111 => {
-                self.prefs.tabs_layout = TabsLayout::Icons;
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(112, 2600);
-            }
-            112 => {
-                self.prefs.tabs_layout = TabsLayout::Left;
-                self.prefs.window_controls = WindowControlsStyle::Windows;
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(113, 2600);
-            }
-            113 => {
-                self.prefs.window_controls = WindowControlsStyle::Mac;
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(114, 2600);
-            }
-            114 => {
-                self.finish_record_clip();
-                // Clip 5: Pre-network Shield Adblock OFF -> ON reload
-                self.prefs.shielded = false;
-                if let Ok(mut ctx) = self.filter_ctx.write() {
-                    ctx.shield.enabled = false;
-                }
-                let ad_page = "data:text/html;charset=utf-8,%3C!doctype%20html%3E%3Chtml%3E%3Cbody%20style='margin:0;font-family:Segoe%20UI,sans-serif;background:%23fafafa;color:%2318181b;padding:42px%2064px'%3E%3Cdiv%20style='max-width:820px;margin:0%20auto'%3E%3Cdiv%20class='ad-banner'%20style='background:%23fee2e2;border:2px%20dashed%20%23ef4444;padding:18px;border-radius:10px;margin-bottom:22px;font-weight:700;color:%23b91c1c'%3ESPONSORED%20AD%20BANNER%20—%20CLICK%20HERE%20NOW%3C/div%3E%3Ch1%20style='font-size:34px;margin:0%200%2014px'%3EDaily%20Tech%20Chronicle%3C/h1%3E%3Cp%20style='font-size:16px;line-height:1.7;color:%233f3f46'%3EModern%20web%20apps%20should%20respect%20your%20attention%20and%20memory.%20Pre-network%20blocking%20stops%20trackers%20and%20ad%20slots%20before%20they%20ever%20render.%3C/p%3E%3Cdiv%20id='ad-sidebar'%20style='background:%23fef3c7;border:2px%20dashed%20%23d97706;padding:24px;border-radius:10px;margin-top:22px;font-weight:700;color:%2392400e'%3EPROMOTED%20TRACKING%20WIDGET%20(3rd-party%20ad%20slot)%3C/div%3E%3C/div%3E%3C/body%3E%3C/html%3E";
-                if let Some(aid) = self.active_tab_id() {
-                    self.navigate_tab(&aid, ad_page);
-                }
-                self.schedule_verify(115, 900);
-            }
-            115 => {
-                self.start_record_clip("05_shield_adblock");
-                self.schedule_verify(116, 3000);
-            }
-            116 => {
-                self.prefs.shielded = true;
-                if let Ok(mut ctx) = self.filter_ctx.write() {
-                    ctx.shield.enabled = true;
-                }
-                self.push_chrome_state();
-                let clean_page = "data:text/html;charset=utf-8,%3C!doctype%20html%3E%3Chtml%3E%3Cbody%20style='margin:0;font-family:Segoe%20UI,sans-serif;background:%23fafafa;color:%2318181b;padding:42px%2064px'%3E%3Cdiv%20style='max-width:820px;margin:0%20auto'%3E%3Cdiv%20style='display:inline-block;background:%23dcfce7;color:%23166534;padding:4px%2010px;border-radius:999px;font-size:12px;font-weight:600;margin-bottom:14px'%3EShield%20Active%20%E2%80%A2%20Ads%20Blocked%3C/div%3E%3Ch1%20style='font-size:34px;margin:0%200%2014px'%3EDaily%20Tech%20Chronicle%3C/h1%3E%3Cp%20style='font-size:16px;line-height:1.7;color:%233f3f46'%3EModern%20web%20apps%20should%20respect%20your%20attention%20and%20memory.%20Pre-network%20blocking%20stops%20trackers%20and%20ad%20slots%20before%20they%20ever%20render.%3C/p%3E%3C/div%3E%3C/body%3E%3C/html%3E";
-                if let Some(aid) = self.active_tab_id() {
-                    self.navigate_tab(&aid, clean_page);
-                }
-                self.schedule_verify(117, 3200);
-            }
-            117 => {
-                self.finish_record_clip();
-                // Clip 6: Focus Modes (Link Peek -> Split View + Divider -> Reader Mode -> Dusk)
-                let article = "data:text/html;charset=utf-8,%3C!doctype%20html%3E%3Chtml%3E%3Cbody%20style='margin:0;font-family:Georgia,serif;background:%23ffffff;color:%2318181b;padding:48px%2072px'%3E%3Carticle%20style='max-width:680px;margin:0%20auto'%3E%3Ch1%20style='font-size:36px;margin-bottom:16px'%3EDesigning%20Calm%20Software%3C/h1%3E%3Cp%20style='font-size:18px;line-height:1.8;color:%233f3f46'%3ECalm%20software%20respects%20visual%20space%20and%20system%20memory.%20Link%20Peek,%20Split%20View,%20Reader%20Mode,%20and%20Dusk%20keep%20your%20reading%20flow%20unbroken.%3C/p%3E%3C/article%3E%3C/body%3E%3C/html%3E";
-                if let Some(aid) = self.active_tab_id() {
-                    self.navigate_tab(&aid, article);
-                }
-                self.schedule_verify(118, 800);
-            }
-            118 => {
-                self.start_record_clip("06_focus_modes");
-                self.schedule_verify(119, 2500);
-            }
-            119 => {
-                // Link Peek
-                self.open_peek("data:text/html;charset=utf-8,%3C!doctype%20html%3E%3Chtml%3E%3Cbody%20style='margin:0;font-family:Segoe%20UI,sans-serif;background:%23f4f4f8;color:%2318181b;padding:36px%2048px'%3E%3Ch2%3ELink%20Peek%20Preview%3C/h2%3E%3Cp%20style='font-size:15px;line-height:1.6'%3EQuickly%20inspect%20any%20link%20over%20your%20current%20tab%20without%20losing%20place.%3C/p%3E%3C/body%3E%3C/html%3E");
-                self.schedule_verify(120, 2700);
-            }
-            120 => {
-                self.close_peek();
-                // Split View
-                let notes_id = self.open_new_tab("data:text/html;charset=utf-8,%3C!doctype%20html%3E%3Chtml%3E%3Cbody%20style='margin:0;font-family:Segoe%20UI,sans-serif;background:%23f8fafc;color:%2318181b;padding:36px'%3E%3Ch2%3ESplit%20View%20Notes%3C/h2%3E%3Cp%20style='line-height:1.6'%3ERead%20source%20material%20and%20take%20notes%20side%20by%20side%20with%20a%20live%20divider.%3C/p%3E%3C/body%3E%3C/html%3E", None, false, false);
-                self.toggle_split_with(&notes_id);
-                self.schedule_verify(121, 2500);
-            }
-            121 => {
-                // Drag Split Divider
-                self.pending_split_ratio = Some(0.62);
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(122, 2200);
-            }
-            122 => {
-                self.pending_split_ratio = None;
-                let aid = self.active_tab_id().unwrap_or_default();
-                self.session.splits.retain(|s| s.left_id != aid && s.right_id != aid);
-                self.layout_webviews();
-                self.push_chrome_state();
-                // Reader Mode (Ctrl+Shift+R)
-                self.handle_shortcut("r", true, false);
-                self.schedule_verify(123, 2700);
-            }
-            123 => {
-                self.handle_shortcut("r", true, false);
-                // Dusk Dark Mode (Ctrl+Shift+D)
-                self.handle_shortcut("d", true, false);
-                self.schedule_verify(124, 2800);
-            }
-            124 => {
-                self.finish_record_clip();
-                // Clip 7: 12-Section Inline Settings + Search
-                self.open_settings_section("appearance");
-                self.schedule_verify(125, 600);
-            }
-            125 => {
-                self.start_record_clip("07_settings_inline");
-                self.schedule_verify(126, 2600);
-            }
-            126 => {
-                let _ = self.chrome_wv.evaluate_script("const sc=document.querySelector('#internal-page .s-content'); if(sc) sc.scrollTo({top:280,behavior:'smooth'});");
-                self.schedule_verify(127, 2500);
-            }
-            127 => {
-                let _ = self.chrome_wv.evaluate_script("settingsQuery='accent'; refreshSettingsView();");
-                self.schedule_verify(128, 2500);
-            }
-            128 => {
-                self.prefs.accent_color = "blue".into();
-                self.push_chrome_state();
-                self.schedule_verify(129, 2500);
-            }
-            129 => {
-                self.finish_record_clip();
-                std::process::exit(0);
-            }
-            _ => {}
-        }
-    }
+            let _ = proxy_nav.send_event(EngineEvent::PopupNavigated { url });
+            true
+        })
+        .build_as_child(host)
+        .ok()?;
+    attach_tab_com_hooks(PEEK_ID.into(), &popup, &env, host.filter_ctx.clone(), host.proxy.clone());
+    attach_popup_close_hook(&popup, host.proxy.clone());
+    let core = popup.webview();
+    PENDING_POPUP.with(|p| *p.borrow_mut() = Some(popup));
+    Some(core)
 }
 
 /// Writes text straight to the Windows clipboard. No shell is involved, so
@@ -4773,24 +4183,6 @@ fn copy_to_clipboard(owner: HWND, text: &str) {
 }
 
 pub fn run(initial_url: Option<String>) {
-    let verify_dir = initial_url
-        .as_deref()
-        .and_then(|s| s.strip_prefix("--self-verify="))
-        .map(PathBuf::from);
-    let shot_dir = initial_url
-        .as_deref()
-        .and_then(|s| s.strip_prefix("--shot="))
-        .map(PathBuf::from);
-    let record_dir = initial_url
-        .as_deref()
-        .and_then(|s| s.strip_prefix("--record-demo="))
-        .map(PathBuf::from);
-    let initial_url = if verify_dir.is_some() || shot_dir.is_some() || record_dir.is_some() {
-        None
-    } else {
-        initial_url
-    };
-
     let event_loop = EventLoopBuilder::<EngineEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
@@ -4879,11 +4271,7 @@ pub fn run(initial_url: Option<String>) {
         .with_undecorated_shadow(true)
         .with_resizable(true)
         .with_visible(false);
-    wb = if record_dir.is_some() {
-        wb.with_inner_size(tao::dpi::PhysicalSize::new(1920, 1080))
-    } else {
-        wb.with_inner_size(LogicalSize::new(1240.0, 820.0))
-    };
+    wb = wb.with_inner_size(LogicalSize::new(1240.0, 820.0));
     let main_window = wb.build(&event_loop).expect("Failed to create main window");
     set_window_class_bg(&main_window, effective_dark);
     apply_dwm_window_style(&main_window, effective_dark, prefs.glass);
@@ -5016,13 +4404,6 @@ pub fn run(initial_url: Option<String>) {
         theme_image_shared,
         window_revealed: false,
         last_ram_trim_ts: 0,
-        verify_dir: verify_dir.or(shot_dir),
-        verify_log: Vec::new(),
-        record_dir,
-        record_clip: String::new(),
-        record_active: false,
-        record_start: std::time::Instant::now(),
-        record_timestamps: Vec::new(),
     };
 
     app.layout_webviews();
@@ -5050,7 +4431,15 @@ pub fn run(initial_url: Option<String>) {
                         app.handle_ui_action(val);
                     }
                 }
-                EngineEvent::PageMessage { raw } => app.handle_page_message(&raw),
+                EngineEvent::PageMessage { tab_id, raw } => app.handle_page_message(&tab_id, &raw),
+                EngineEvent::PopupOpened { url } => app.show_popup(url),
+                EngineEvent::PopupNavigated { url } => {
+                    if app.peek_wv.is_some() {
+                        app.peek_url = Some(url);
+                        app.push_chrome_state();
+                    }
+                }
+                EngineEvent::PopupClosed => app.close_peek(),
                 EngineEvent::Accelerator { vk, ctrl, shift, alt } => {
                     app.handle_vk_accelerator(vk, ctrl, shift, alt);
                 }
@@ -5143,35 +4532,6 @@ pub fn run(initial_url: Option<String>) {
                             app.show_toast("Captured PNG to Downloads");
                             app.push_chrome_state();
                             app.save_all();
-                        }
-                    }
-                    PreviewPurpose::VerifyFile(path) => {
-                        let _ = std::fs::write(path, &png_bytes);
-                    }
-                    PreviewPurpose::RecordFrame { clip, idx, t_ms } => {
-                        if let Some(dir) = &app.record_dir {
-                            let fpath = dir.join(&clip).join(format!("f_{idx:05}.png"));
-                            let _ = std::fs::write(fpath, &png_bytes);
-                            if app.record_active && app.record_clip == clip {
-                                app.record_timestamps.push((idx, t_ms));
-                                let next_ms = app.record_start.elapsed().as_millis() as u64;
-                                app.capture_record_pair(clip, idx + 1, next_ms);
-                            }
-                        }
-                    }
-                    PreviewPurpose::RecordOverlay { clip, idx, slot, px, py } => {
-                        if let Some(dir) = &app.record_dir {
-                            let cdir = dir.join(&clip);
-                            let ov_path = cdir.join(format!("ov_{idx:05}_{slot}.png"));
-                            let _ = std::fs::write(&ov_path, &png_bytes);
-                            if let Ok(mut f) = std::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(cdir.join("overlays.txt"))
-                            {
-                                use std::io::Write;
-                                let _ = writeln!(f, "{idx} {slot} {px} {py}");
-                            }
                         }
                     }
                 },
@@ -5425,7 +4785,6 @@ pub fn run(initial_url: Option<String>) {
                 EngineEvent::RevealStartup => app.reveal_window_once(),
                 EngineEvent::WakeTick => app.on_wake_tick(),
                 EngineEvent::AnimTick(anim_id) => app.step_animation(anim_id),
-                EngineEvent::VerifyStep(st) => app.run_verify_step(st),
             },
             _ => {}
         }

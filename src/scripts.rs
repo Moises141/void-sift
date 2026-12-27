@@ -5,7 +5,7 @@
 /// Find-in-Page helper, and custom Context Menu event extractor.
 #[allow(clippy::too_many_arguments)]
 pub fn build_page_init_script(
-    tab_id: &str,
+    key: &str,
     shield_css: &str,
     youtube_adblock: bool,
     curtain_css: &str,
@@ -17,7 +17,7 @@ pub fn build_page_init_script(
     let shield_lit = serde_json::to_string(shield_css).unwrap_or_else(|_| "\"\"".into());
     let curtain_lit = serde_json::to_string(curtain_css).unwrap_or_else(|_| "\"\"".into());
     let site_lit = serde_json::to_string(site_css).unwrap_or_else(|_| "\"\"".into());
-    let tab_lit = serde_json::to_string(tab_id).unwrap_or_else(|_| "\"\"".into());
+    let key_lit = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into());
 
     let yt_block = if youtube_adblock { YOUTUBE_ADBLOCK_JS } else { "" };
     let dusk_block = if dusk_active { DUSK_JS } else { "" };
@@ -26,9 +26,14 @@ pub fn build_page_init_script(
         r#"(function() {{
   if (window.__siftInstalled) return;
   window.__siftInstalled = true;
-  const TAB_ID = {tab_lit};
+  const KEY = JSON.stringify({key_lit});
+  // Captured before any page script runs.
+  const stringify = JSON.stringify;
+  const send = window.chrome.webview.postMessage.bind(window.chrome.webview);
   const post = (obj) => {{
-    try {{ window.chrome.webview.postMessage(JSON.stringify(Object.assign({{ tabId: TAB_ID }}, obj))); }} catch (e) {{}}
+    // The key is joined as text, never stored on an object, so page code that
+    // patches JSON or Object cannot observe it.
+    try {{ send('{{"key":' + KEY + ',"msg":' + stringify(obj) + '}}'); }} catch (e) {{}}
   }};
 
   window.__officeSheet = function(id, css) {{
@@ -71,6 +76,7 @@ pub fn build_page_init_script(
 
   // Dirty form input tracking so tab sleeping never drops unsaved typing
   document.addEventListener('input', function(e) {{
+    if (!e.isTrusted) return;
     var t = e.target;
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) {{
       post({{ type: 'dirtyInput', dirty: true }});
@@ -80,6 +86,7 @@ pub fn build_page_init_script(
   // Hover link preview URL status
   var lastHref = '';
   document.addEventListener('mouseover', function(e) {{
+    if (!e.isTrusted) return;
     var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
     var href = a ? a.href : '';
     if (href !== lastHref) {{
@@ -90,6 +97,7 @@ pub fn build_page_init_script(
 
   // Alt-click Split View & Shift-click Peek link modifiers
   document.addEventListener('click', function(e) {{
+    if (!e.isTrusted) return;
     var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
     if (!a || !a.href || a.href.startsWith('javascript:')) return;
     if (e.altKey && !e.ctrlKey && !e.shiftKey) {{
@@ -103,6 +111,7 @@ pub fn build_page_init_script(
 
   // Replace native Edge right-click menu with Sift's clean custom menu
   document.addEventListener('contextmenu', function(e) {{
+    if (!e.isTrusted) return;
     if (window.__officeVeil && window.__officeVeil.isLive()) return;
     e.preventDefault();
     var target = e.target;
@@ -127,8 +136,10 @@ pub fn build_page_init_script(
   }}, false);
 
   // Keyboard fallback & Backspace navigation inside document
-  window.__siftPost = post;
+  // The only message page-visible code may trigger: a find-in-page count.
+  window.__siftFindDone = function(n) {{ post({{ type: 'findResult', count: Number(n) || 0 }}); }};
   document.addEventListener('keydown', function(e) {{
+    if (!e.isTrusted) return;
     if (e.key === 'Escape') {{
       if (window.__officeVeil && window.__officeVeil.isLive()) {{
         e.preventDefault(); e.stopPropagation();
@@ -148,7 +159,7 @@ pub fn build_page_init_script(
     }}
   }}, true);
 }})();"#,
-        tab_lit = tab_lit,
+        key_lit = key_lit,
         shield_lit = shield_lit,
         curtain_lit = curtain_lit,
         site_lit = site_lit,
@@ -403,7 +414,7 @@ const CURTAIN_PICKER_JS: &str = r#"
   }
   function swallow(e) { if (live) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); } }
   function onPress(e) {
-    if (!live) return;
+    if (!live || !e.isTrusted) return;
     swallow(e);
     var el = target || document.elementFromPoint(e.clientX, e.clientY);
     if (!el || el === frame || el === banner || el === document.documentElement || el === document.body) return;
@@ -718,7 +729,7 @@ window.__siftTogglePlayback = function() {
 window.__siftFind = function(query, backwards) {
   if (!query) {
     try { window.getSelection().removeAllRanges(); } catch (e) {}
-    if (window.__siftPost) window.__siftPost({ type: 'findResult', count: 0 });
+    if (window.__siftFindDone) window.__siftFindDone(0);
     return { found: false, count: 0 };
   }
   var count = 0;
@@ -731,7 +742,7 @@ window.__siftFind = function(query, backwards) {
   try {
     found = window.find(query, false, !!backwards, true, false, false, false);
   } catch (e) {}
-  if (window.__siftPost) window.__siftPost({ type: 'findResult', count: count });
+  if (window.__siftFindDone) window.__siftFindDone(count);
   return { found: found, count: count };
 };
 
