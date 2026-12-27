@@ -746,23 +746,6 @@ window.__siftFind = function(query, backwards) {
   return { found: found, count: count };
 };
 
-window.__siftPasteAtContext = function() {
-  var el = document.activeElement || window.__siftLastContextEl;
-  if (el && el.focus) el.focus();
-  if (navigator.clipboard && navigator.clipboard.readText) {
-    navigator.clipboard.readText().then(function(txt) {
-      if (!txt || !el) return;
-      if (typeof el.value === 'string') {
-        var s = el.selectionStart || 0, end = el.selectionEnd || 0;
-        el.value = el.value.slice(0, s) + txt + el.value.slice(end);
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-      } else if (el.isContentEditable) {
-        document.execCommand('insertText', false, txt);
-      }
-    }).catch(function() {});
-  }
-};
-
 "#;
 
 #[cfg(test)]

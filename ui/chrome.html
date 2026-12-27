@@ -3519,6 +3519,20 @@ function drawOmniList() {
   });
 }
 
+// Every state push rebuilds these views, so carry typed-but-unsubmitted text across.
+function takeDrafts(root, view) {
+  const drafts = root.dataset.view === view
+    ? [...root.querySelectorAll('input[id], textarea[id]')]
+        .filter(el => el.value !== el.defaultValue)
+        .map(el => [el.id, el.value])
+    : [];
+  root.dataset.view = view;
+  return () => drafts.forEach(([id, value]) => {
+    const el = document.getElementById(id);
+    if (el) el.value = value;
+  });
+}
+
 function renderInternalWorkspace(kind, s) {
   const container = document.getElementById('internal-page');
   if (!container) return;
@@ -3532,6 +3546,7 @@ function renderInternalWorkspace(kind, s) {
   const prevPageScroll = container.querySelector('.ws-page')?.scrollTop || 0;
   const prevWelcomeScroll = container.querySelector('.welcome-body')?.scrollTop || 0;
 
+  const restoreDrafts = takeDrafts(container, kind);
   const data = Object.assign({}, s, s.internal || {});
   if (kind === 'welcome') {
     container.innerHTML = `<div class="ws-page" style="align-items:center;justify-content:center;padding:24px;overflow-y:auto">${renderWelcomeHtml(data)}</div>`;
@@ -3540,6 +3555,8 @@ function renderInternalWorkspace(kind, s) {
   } else {
     container.innerHTML = `<div class="ws-page"><div class="ws-list-wrap">${renderPanelListHtml(kind, data)}</div></div>`;
   }
+
+  restoreDrafts();
 
   const sc = container.querySelector('.s-content');
   if (sc && prevContentScroll) sc.scrollTop = prevContentScroll;
@@ -4281,7 +4298,7 @@ function renderSettingsHtml(data, inTab) {
                 <div class="s-row-title">Add from Chrome Web Store</div>
                 <div class="s-row-detail">Paste a Chrome Web Store link or extension ID to download and install</div>
                 <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
-                  <input id="ext-store-inp" class="s-input" style="flex:1;min-width:200px" placeholder="https://chromewebstore.google.com/detail/... or ID">
+                  <input id="ext-store-inp" class="s-input" style="flex:1;min-width:200px" placeholder="https://chromewebstore.google.com/detail/... or ID" onkeydown="if(event.key==='Enter')post({action:'installExtensionFromStore',input:this.value})">
                   <button class="pill-btn primary" onclick="post({action:'installExtensionFromStore',input:document.getElementById('ext-store-inp').value})">Add Extension</button>
                   <button class="pill-btn" onclick="post({action:'openChromeWebStore'})">Open Web Store</button>
                 </div>
@@ -4485,13 +4502,25 @@ function renderSettingsHtml(data, inTab) {
 // =========================================================================
 // Unified Custom Right-Click Context Menus (Sidebar, Home & Web Pages)
 // =========================================================================
+function editItems(canEdit, canCopy) {
+  const item = (cmd, label, key) =>
+    `<button class="ctx-item" data-edit-cmd="${cmd}"><span>${label}</span><span class="ctx-key">${key}</span></button>`;
+  return (canEdit ? item('cut', 'Cut', 'Ctrl+X') : '')
+    + (canCopy ? item('copy', 'Copy', 'Ctrl+C') : '')
+    + (canEdit ? item('paste', 'Paste', 'Ctrl+V') : '')
+    + item('selectAll', 'Select All', 'Ctrl+A');
+}
+
+// Clicking a menu item must not pull focus out of the text box being edited.
+document.getElementById('ctx-menu').addEventListener('mousedown', (e) => e.preventDefault());
+
 function openContextMenuAt(x, y, itemsHtml, payload) {
   ctxPayload = payload;
   const menu = document.getElementById('ctx-menu');
   menu.innerHTML = itemsHtml;
   menu.style.left = Math.max(6, Math.min(x, window.innerWidth - 224)) + 'px';
-  menu.style.top = Math.max(6, Math.min(y, window.innerHeight - 360)) + 'px';
   menu.classList.add('shown');
+  menu.style.top = Math.max(6, Math.min(y, window.innerHeight - menu.offsetHeight - 6)) + 'px';
   siftSpring(menu, { opacity: [0, 1], transform: ['scale(0.96)', 'scale(1)'] }, 'fast');
 }
 
@@ -4520,15 +4549,10 @@ window.__showPageContextMenu = (info, snapUrl) => {
       <button class="ctx-item" data-page-act="openMedia"><span>Open ${mediaKind === 'video' ? 'Video' : 'Image'} in New Tab</span></button>
       <button class="ctx-item" data-page-act="copyMedia"><span>Copy ${mediaKind === 'video' ? 'Video' : 'Image'} Address</span></button>`;
   }
+  html += `<div class="ctx-sep"></div>` + editItems(isEditable, isEditable || !!selection);
   if (selection) {
     const short = selection.length > 22 ? selection.slice(0, 22) + '…' : selection;
-    html += `<div class="ctx-sep"></div>
-      <button class="ctx-item" data-page-act="copySel"><span>Copy Text</span></button>
-      <button class="ctx-item" data-page-act="searchSel"><span>Search "${escAttr(short)}"</span></button>`;
-  }
-  if (isEditable) {
-    html += `<div class="ctx-sep"></div>
-      <button class="ctx-item" data-page-act="pasteEditable"><span>Paste</span></button>`;
+    html += `<button class="ctx-item" data-page-act="searchSel"><span>Search "${escAttr(short)}"</span></button>`;
   }
   html += `<div class="ctx-sep"></div>
     <button class="ctx-item" data-page-act="bookmark"><span>Bookmark This Page</span></button>
@@ -4544,6 +4568,13 @@ window.__showPageContextMenu = (info, snapUrl) => {
 document.addEventListener('contextmenu', (e) => {
   e.preventDefault();
   if (!STATE) return;
+
+  const field = e.target.closest('textarea, input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]):not([type=button])');
+  if (field) {
+    field.focus();
+    openContextMenuAt(e.clientX, e.clientY, editItems(!field.readOnly, true), { kind: 'field' });
+    return;
+  }
 
   const navBtn = e.target.closest('[data-act="back"], [data-act="forward"]');
   if (navBtn) {
@@ -4594,15 +4625,21 @@ document.addEventListener('contextmenu', (e) => {
     return;
   }
 
-  // Blank sidebar or Home canvas right-click
+  // Tab actions belong to the sidebar, tab bar and Home canvas only, not to
+  // Settings and other internal pages that share this webview.
+  if (!e.target.closest('#sidebar, #top-strip, #home-canvas')) {
+    if (String(window.getSelection()).trim()) {
+      openContextMenuAt(e.clientX, e.clientY, editItems(false, true), { kind: 'field' });
+    } else {
+      hideCtx();
+    }
+    return;
+  }
+
   openContextMenuAt(e.clientX, e.clientY, `
     <button class="ctx-item" onclick="post({action:'newTab'});hideCtx()"><span>New Tab</span><span class="ctx-key">Ctrl+T</span></button>
     <button class="ctx-item" onclick="post({action:'shortcut',key:'n',shift:true,alt:false});hideCtx()"><span>New Private Tab</span><span class="ctx-key">Ctrl+Shift+N</span></button>
     <button class="ctx-item" onclick="post({action:'reopenClosedTab'});hideCtx()"><span>Reopen Closed Tab</span><span class="ctx-key">Ctrl+Shift+T</span></button>
-    <div class="ctx-sep"></div>
-    <button class="ctx-item" onclick="post({action:'openOverlay',mode:'addFolder'});hideCtx()"><span>New Pin / RSS Folder…</span></button>
-    <button class="ctx-item" onclick="settingsPage='themes';post({action:'openOverlay',mode:'settings'});hideCtx()"><span>Theme Settings…</span></button>
-    <button class="ctx-item" onclick="post({action:'openOverlay',mode:'settings'});hideCtx()"><span>Settings</span><span class="ctx-key">Ctrl+,</span></button>
   `, { kind: 'blank' });
 });
 
@@ -4626,6 +4663,12 @@ window.__setPeekBackdrop = (snapUrl) => {
 // Unified Click & Drag Handlers
 // =========================================================================
 document.addEventListener('click', (e) => {
+  const editBtn = e.target.closest('[data-edit-cmd]');
+  if (editBtn) {
+    post({ action: 'editCommand', cmd: editBtn.dataset.editCmd, tabId: (ctxPayload && ctxPayload.tabId) || null });
+    hideCtx();
+    return;
+  }
   if (!e.target.closest('#ctx-menu')) hideCtx();
   if (spacesDrawerOpen && !e.target.closest('#spaces-drawer') && !e.target.closest('#space-menu-btn')) {
     spacesDrawerOpen = false;

@@ -1218,6 +1218,26 @@ pub fn parse_crx3_zip(bytes: &[u8]) -> Result<&[u8], String> {
 }
 
 /// Unpacks a CRX3 extension downloaded from the Chrome Web Store into `extensions_root/<id>`.
+/// Runs a Chromium editing command on whatever is focused in the webview, so
+/// cut, copy and paste behave like their keyboard shortcuts in every field.
+pub fn run_edit_command(webview: &WebView, command: &str) {
+    if !matches!(command, "cut" | "copy" | "paste" | "selectAll") {
+        return;
+    }
+    let params = serde_json::json!({ "type": "rawKeyDown", "commands": [command] });
+    let params = HSTRING::from(params.to_string());
+    let done = webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+        |_, _| Ok(()),
+    ));
+    unsafe {
+        let _ = webview.webview().CallDevToolsProtocolMethod(
+            windows_core::w!("Input.dispatchKeyEvent"),
+            &params,
+            &done,
+        );
+    }
+}
+
 pub fn install_extension_from_store_async(
     input: String,
     extensions_root: std::path::PathBuf,

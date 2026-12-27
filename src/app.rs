@@ -30,6 +30,7 @@ use crate::engine::{
     attach_tab_com_hooks, bring_webview_to_front, capture_preview_async, create_shared_environment,
     encode_png_data_url, fetch_rss_feed_async, fetch_suggestions_async, go_back, go_forward,
     inspect_unpacked_extension, install_extension_from_store_async, sync_profile_extensions, attach_popup_close_hook,
+    run_edit_command,
     query_renderer_memory_mb, query_webview_favicon, reload,
     set_chrome_transparent, set_low_memory, set_muted, set_preferred_color_scheme,
     set_window_class_bg, set_zoom, stop_loading, trim_process_tree_working_set, EngineEvent,
@@ -2054,6 +2055,25 @@ impl App {
                 self.page_ctx_open = false;
                 self.layout_webviews();
             }
+            "editCommand" => {
+                let cmd = msg.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+                match msg.get("tabId").and_then(|v| v.as_str()) {
+                    // A web page: bring it back from behind the menu first.
+                    Some(id) => {
+                        self.page_ctx_open = false;
+                        self.layout_webviews();
+                        if let Some(wv) = self.tab_wvs.get(id) {
+                            let _ = wv.focus();
+                            run_edit_command(wv, cmd);
+                        }
+                    }
+                    // A text box in Sift's own UI.
+                    None => {
+                        let _ = self.chrome_wv.focus();
+                        run_edit_command(&self.chrome_wv, cmd);
+                    }
+                }
+            }
             "pageContextAction" => {
                 self.page_ctx_open = false;
                 let act = msg.get("act").and_then(|v| v.as_str()).unwrap_or("");
@@ -2084,22 +2104,9 @@ impl App {
                         copy_to_clipboard(HWND(self.main_window.hwnd() as _), media_src);
                         self.show_toast("Copied media address");
                     }
-                    "copySel" if !selection.is_empty() => {
-                        copy_to_clipboard(HWND(self.main_window.hwnd() as _), selection);
-                        self.show_toast("Copied text");
-                    }
                     "searchSel" if !selection.is_empty() => {
                         if let Some(dest) = resolve_input(selection, &self.prefs, false) {
                             self.open_new_tab(&dest, None, false, true);
-                        }
-                    }
-                    "pasteEditable" => {
-                        if let Some(aid) = self.active_tab_id() {
-                            if let Some(wv) = self.tab_wvs.get(&aid) {
-                                let _ = wv.evaluate_script(
-                                    "window.__siftPasteAtContext && window.__siftPasteAtContext();",
-                                );
-                            }
                         }
                     }
                     "bookmark" => self.bookmark_active_tab(),
@@ -3917,6 +3924,7 @@ impl App {
                     obj.insert("canBack".into(), json!(can_back));
                     obj.insert("canForward".into(), json!(can_fwd));
                     obj.insert("readerMode".into(), json!(reader));
+                    obj.insert("tabId".into(), json!(&tab_id));
                 }
                 self.pending_page_ctx = Some(msg);
 
