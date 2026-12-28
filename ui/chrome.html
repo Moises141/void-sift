@@ -4524,11 +4524,15 @@ function openContextMenuAt(x, y, itemsHtml, payload) {
   siftSpring(menu, { opacity: [0, 1], transform: ['scale(0.96)', 'scale(1)'] }, 'fast');
 }
 
-window.__showPageContextMenu = (info, snapUrl) => {
+let snapClearTimer = 0;
+
+window.__showPageContextMenu = async (info, snapUrl, seq) => {
+  clearTimeout(snapClearTimer);
   if (snapUrl) {
     const cs = document.getElementById('card-snap');
     cs.src = snapUrl;
     cs.style.display = 'block';
+    try { await cs.decode(); } catch {}
   }
   const { x, y, href, mediaSrc, mediaKind, selection, isEditable, canBack, canForward, readerMode } = info;
   const escAttr = (v) => esc(v || '');
@@ -4563,6 +4567,12 @@ window.__showPageContextMenu = (info, snapUrl) => {
     <button class="ctx-item" data-page-act="siteStyle"><span>Customize Page Look…</span></button>`;
 
   openContextMenuAt(x, y, html, info);
+
+  // Hide the live page only once its snapshot and the menu are on screen.
+  let told = false;
+  const ready = () => { if (!told) { told = true; post({ action: 'pageCtxReady', seq }); } };
+  requestAnimationFrame(() => requestAnimationFrame(ready));
+  setTimeout(ready, 100);
 };
 
 document.addEventListener('contextmenu', (e) => {
@@ -4648,8 +4658,15 @@ function hideCtx() {
   const wasPage = ctxPayload && ctxPayload.kind === undefined && menu.classList.contains('shown');
   menu.classList.remove('shown');
   const cs = document.getElementById('card-snap');
-  if (cs) { cs.style.display = 'none'; cs.removeAttribute('src'); }
-  if (wasPage) post({ action: 'closePageCtx' });
+  const clearSnap = () => { if (cs) { cs.style.display = 'none'; cs.removeAttribute('src'); } };
+  // Leave the snapshot up briefly so the live page is back before it goes.
+  clearTimeout(snapClearTimer);
+  if (wasPage) {
+    snapClearTimer = setTimeout(clearSnap, 120);
+    post({ action: 'closePageCtx' });
+  } else {
+    clearSnap();
+  }
 }
 
 window.__setPeekBackdrop = (snapUrl) => {

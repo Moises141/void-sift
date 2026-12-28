@@ -4,6 +4,26 @@
 /// Reader mode + Markdown helper, Picture-in-Picture, 
 /// Find-in-Page helper, and custom Context Menu event extractor.
 #[allow(clippy::too_many_arguments)]
+/// "Add to Sift" button on Chrome Web Store extension pages. The timer only
+/// exists on that one host, because the store changes pages without reloading.
+const STORE_BUTTON_JS: &str = r#"
+  if (window === window.top && location.hostname === 'chromewebstore.google.com') {
+    var addBtn = document.createElement('button');
+    addBtn.id = 'sift-add-extension';
+    addBtn.textContent = 'Add to Sift';
+    addBtn.style.cssText = 'position:fixed;right:24px;bottom:24px;z-index:2147483647;padding:12px 20px;border:0;border-radius:24px;background:#1a73e8;color:#fff;font:600 14px system-ui;box-shadow:0 4px 16px rgba(0,0,0,.35);cursor:pointer';
+    addBtn.addEventListener('click', function(e) {
+      if (e.isTrusted) post({ type: 'installFromStore' });
+    });
+    var syncAddBtn = function() {
+      var onItem = /^\/detail\/(?:[^\/]+\/)?[a-p]{32}\/?$/.test(location.pathname);
+      if (onItem && !addBtn.isConnected && document.body) document.body.appendChild(addBtn);
+      else if (!onItem && addBtn.isConnected) addBtn.remove();
+    };
+    setInterval(syncAddBtn, 500);
+  }
+"#;
+
 pub fn build_page_init_script(
     key: &str,
     shield_css: &str,
@@ -108,6 +128,8 @@ pub fn build_page_init_script(
       post({{ type: 'peekLink', url: a.href }});
     }}
   }}, true);
+
+  {STORE_BUTTON_JS}
 
   // Replace native Edge right-click menu with Sift's clean custom menu
   document.addEventListener('contextmenu', function(e) {{

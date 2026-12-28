@@ -29,7 +29,7 @@ use crate::engine::{
     apply_dwm_window_style, attach_accelerator_hook,
     attach_tab_com_hooks, bring_webview_to_front, capture_preview_async, create_shared_environment,
     encode_png_data_url, fetch_rss_feed_async, fetch_suggestions_async, go_back, go_forward,
-    inspect_unpacked_extension, install_extension_from_store_async, sync_profile_extensions, attach_popup_close_hook,
+    inspect_unpacked_extension, install_extension_from_store_async, parse_store_extension_id, sync_profile_extensions, attach_popup_close_hook,
     run_edit_command,
     query_renderer_memory_mb, query_webview_favicon, reload,
     set_chrome_transparent, set_low_memory, set_muted, set_preferred_color_scheme,
@@ -101,6 +101,8 @@ struct App {
     find_count: usize,
     page_ctx_open: bool,
     pending_page_ctx: Option<Value>,
+    /// Menu waiting for the UI to draw the page snapshot before the page hides.
+    page_ctx_awaiting: Option<u64>,
 
     browser_sources: Vec<store::BrowserImportSource>,
     last_import_summary: Option<String>,
@@ -1118,6 +1120,36 @@ impl App {
         self.toggle_split_with(&right_id);
     }
 
+    /// The "Add to Sift" button on a Web Store page. The ID comes from the
+    /// webview's real address, never from the page's message.
+    fn confirm_store_install(&mut self, tab_id: &str) {
+        let Some(url) = self.tab_wvs.get(tab_id).and_then(|wv| wv.url().ok()) else {
+            return;
+        };
+        if !url.starts_with("https://chromewebstore.google.com/detail/") {
+            return;
+        }
+        let Some(ext_id) = parse_store_extension_id(&url) else {
+            return;
+        };
+        let answer = rfd::MessageDialog::new()
+            .set_title("Add extension to Sift?")
+            .set_description(format!(
+                "Extensions can read and change data on the sites they run on.\n\n{url}"
+            ))
+            .set_buttons(rfd::MessageButtons::OkCancel)
+            .show();
+        if answer != rfd::MessageDialogResult::Ok {
+            return;
+        }
+        self.show_toast("Downloading extension from Chrome Web Store...");
+        install_extension_from_store_async(
+            ext_id,
+            store::data_dir().join("extensions"),
+            self.proxy.clone(),
+        );
+    }
+
     fn open_peek(&mut self, url: &str) {
         self.close_peek();
         if !self.prefs.peeks_links {
@@ -2051,7 +2083,17 @@ impl App {
                 let initial = String::new();
                 self.open_overlay(mode, &initial, false);
             }
+            "pageCtxReady" => {
+                let seq = msg.get("seq").and_then(|v| v.as_u64());
+                if seq.is_some() && seq == self.page_ctx_awaiting {
+                    self.page_ctx_awaiting = None;
+                    self.page_ctx_open = true;
+                    self.layout_webviews();
+                    let _ = self.chrome_wv.focus();
+                }
+            }
             "closePageCtx" => {
+                self.page_ctx_awaiting = None;
                 self.page_ctx_open = false;
                 self.layout_webviews();
             }
@@ -3892,6 +3934,7 @@ impl App {
                     }
                 }
             }
+            "installFromStore" => self.confirm_store_install(&tab_id),
             "peekLink" => {
                 if let Some(u) = msg.get("url").and_then(|v| v.as_str()) {
                     self.open_peek(u);
@@ -4388,6 +4431,7 @@ pub fn run(initial_url: Option<String>) {
         find_count: 0,
         page_ctx_open: false,
         pending_page_ctx: None,
+        page_ctx_awaiting: None,
         browser_sources,
         last_import_summary: None,
         arc_undo_snapshot: None,
@@ -4470,14 +4514,12 @@ pub fn run(initial_url: Option<String>) {
                             }
                             Some(PendingPreview::PageContextMenu) => {
                                 if let Some(info) = app.pending_page_ctx.take() {
-                                    app.page_ctx_open = true;
+                                    app.page_ctx_awaiting = Some(seq);
                                     let snap_lit = serde_json::to_string(&data_url)
                                         .unwrap_or_else(|_| "\"\"".into());
                                     let _ = app.chrome_wv.evaluate_script(&format!(
-                                        "window.__showPageContextMenu && window.__showPageContextMenu({info}, {snap_lit});"
+                                        "window.__showPageContextMenu && window.__showPageContextMenu({info}, {snap_lit}, {seq});"
                                     ));
-                                    app.layout_webviews();
-                                    let _ = app.chrome_wv.focus();
                                 }
                             }
                             Some(PendingPreview::PeekBackdrop) => {
