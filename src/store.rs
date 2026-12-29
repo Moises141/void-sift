@@ -1,6 +1,24 @@
 use serde::{de::DeserializeOwned, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+/// Appends a line to `sift.log` in the data directory, for bug reports.
+/// Starts over once the file passes 1 MB.
+pub fn log_line(msg: &str) {
+    use std::io::Write as _;
+    let path = data_dir().join("sift.log");
+    let full = fs::metadata(&path).is_ok_and(|m| m.len() > 1_000_000);
+    let mut options = fs::OpenOptions::new();
+    options.create(true);
+    if full {
+        options.write(true).truncate(true);
+    } else {
+        options.append(true);
+    }
+    if let Ok(mut file) = options.open(path) {
+        let _ = writeln!(file, "{} {msg}", chrono::Utc::now().to_rfc3339());
+    }
+}
+
 /// Returns Sift's local data directory (`%LOCALAPPDATA%\Sift`, or `SIFT_DATA_DIR` if set).
 pub fn data_dir() -> PathBuf {
     let dir = if let Ok(custom) = std::env::var("SIFT_DATA_DIR") {

@@ -3044,6 +3044,22 @@ function renderOverlay() {
 
   bd.className = 'shown';
 
+  if (m === 'confirmInstall') {
+    host.innerHTML = `
+      <div class="omni-container" onclick="event.stopPropagation()">
+        <div class="omni-box" style="height:auto;display:block;padding:20px">
+          <div style="font-size:15px;font-weight:600;margin-bottom:8px">Add this extension to Sift?</div>
+          <div style="color:var(--muted);font-size:12px;word-break:break-all">${esc(OVERLAY.initialText || '')}</div>
+          <p style="font-size:12.5px">Extensions can read and change data on the sites they run on.</p>
+          <div style="display:flex;gap:8px;justify-content:flex-end">
+            <button class="pill-btn" onclick="closeOverlay()">Cancel</button>
+            <button class="pill-btn primary" onclick="post({action:'confirmStoreInstall'})">Add Extension</button>
+          </div>
+        </div>
+      </div>`;
+    return;
+  }
+
   if (m === 'welcome') {
     host.innerHTML = renderWelcomeHtml();
     return;

@@ -103,6 +103,10 @@ struct App {
     pending_page_ctx: Option<Value>,
     /// Menu waiting for the UI to draw the page snapshot before the page hides.
     page_ctx_awaiting: Option<u64>,
+    /// Tab and extension ID waiting for the user to confirm an install.
+    pending_store_install: Option<(String, String)>,
+    /// Tab whose "Add to Sift" button shows install progress.
+    store_install_tab: Option<String>,
 
     browser_sources: Vec<store::BrowserImportSource>,
     last_import_summary: Option<String>,
@@ -604,6 +608,7 @@ impl App {
             .with_bounds(Self::make_rect(cx, cy, cw, ch))
             .with_theme(self.wry_theme())
             .with_browser_extensions_enabled(true)
+            .with_devtools(true)
             .with_default_context_menus(false)
             .with_browser_accelerator_keys(false)
             .with_url(&tab.url)
@@ -1132,22 +1137,40 @@ impl App {
         let Some(ext_id) = parse_store_extension_id(&url) else {
             return;
         };
-        let answer = rfd::MessageDialog::new()
-            .set_title("Add extension to Sift?")
-            .set_description(format!(
-                "Extensions can read and change data on the sites they run on.\n\n{url}"
-            ))
-            .set_buttons(rfd::MessageButtons::OkCancel)
-            .show();
-        if answer != rfd::MessageDialogResult::Ok {
+        store::log_line(&format!("Add to Sift clicked for {ext_id}"));
+        self.pending_store_install = Some((tab_id.to_string(), ext_id));
+        self.open_overlay("confirmInstall", &url, false);
+    }
+
+    fn start_store_install(&mut self) {
+        let Some((tab_id, ext_id)) = self.pending_store_install.take() else {
             return;
-        }
-        self.show_toast("Downloading extension from Chrome Web Store...");
+        };
+        self.close_overlay();
+        self.store_install_tab = Some(tab_id);
+        self.report_store_install("Downloading\u{2026}");
+        // Google only serves builds that support the version we report.
+        let engine = wry::webview_version().unwrap_or_else(|_| "131.0.6778.204".into());
         install_extension_from_store_async(
             ext_id,
+            engine,
             store::data_dir().join("extensions"),
             self.proxy.clone(),
         );
+    }
+
+    /// Toasts sit underneath web pages, so progress also goes on the
+    /// "Add to Sift" button that started the install.
+    fn report_store_install(&self, text: &str) {
+        store::log_line(&format!("Extension install: {text}"));
+        self.show_toast(text);
+        let Some(wv) = self.store_install_tab.as_ref().and_then(|id| self.tab_wvs.get(id)) else {
+            return;
+        };
+        let lit = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
+        let _ = wv.evaluate_script(&format!(
+            "{{const b=document.getElementById('sift-add-extension');if(b)b.textContent={lit};}}"
+        ));
     }
 
     fn open_peek(&mut self, url: &str) {
@@ -1208,6 +1231,7 @@ impl App {
             .with_environment(self.env.clone())
             .with_bounds(Self::make_rect(px, py, pw, ph))
             .with_theme(self.wry_theme())
+            .with_devtools(true)
             .with_default_context_menus(false)
             .with_browser_accelerator_keys(false)
             .with_url(url)
@@ -1515,6 +1539,14 @@ impl App {
             });
             self.layout_webviews();
             self.push_chrome_state();
+            return;
+        }
+        if vk == 0x7B && !ctrl && !shift && !alt {
+            // F12: developer tools for the current page, or Sift's UI without one.
+            match self.active_tab_id().and_then(|id| self.tab_wvs.get(&id)) {
+                Some(wv) => wv.open_devtools(),
+                None => self.chrome_wv.open_devtools(),
+            }
             return;
         }
         if vk == 0x74 && !alt {
@@ -2083,6 +2115,7 @@ impl App {
                 let initial = String::new();
                 self.open_overlay(mode, &initial, false);
             }
+            "confirmStoreInstall" => self.start_store_install(),
             "pageCtxReady" => {
                 let seq = msg.get("seq").and_then(|v| v.as_u64());
                 if seq.is_some() && seq == self.page_ctx_awaiting {
@@ -3173,8 +3206,11 @@ impl App {
                 let input = msg.get("input").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
                 if !input.is_empty() {
                     self.show_toast("Downloading extension from Chrome Web Store...");
+                    self.store_install_tab = None;
+                    let engine = wry::webview_version().unwrap_or_else(|_| "131.0.6778.204".into());
                     install_extension_from_store_async(
                         input,
+                        engine,
                         store::data_dir().join("extensions"),
                         self.proxy.clone(),
                     );
@@ -4340,6 +4376,7 @@ pub fn run(initial_url: Option<String>) {
     let chrome_wv = WebViewBuilder::new()
         .with_environment(env.clone())
         .with_transparent(prefs.glass)
+        .with_devtools(true)
         .with_default_context_menus(false)
         .with_browser_accelerator_keys(false)
         // Its own profile: web extensions must never run inside Sift's own UI.
@@ -4432,6 +4469,8 @@ pub fn run(initial_url: Option<String>) {
         page_ctx_open: false,
         pending_page_ctx: None,
         page_ctx_awaiting: None,
+        pending_store_install: None,
+        store_install_tab: None,
         browser_sources,
         last_import_summary: None,
         arc_undo_snapshot: None,
@@ -4794,7 +4833,7 @@ pub fn run(initial_url: Option<String>) {
                             app.save_all();
                         }
                     }
-                    Err(e) => app.show_toast(&format!("Extension failed to load: {e}")),
+                    Err(e) => app.report_store_install(&format!("Extension failed to load: {e}")),
                 },
                 EngineEvent::ExtensionInstallDone {
                     ext_id,
@@ -4806,7 +4845,7 @@ pub fn run(initial_url: Option<String>) {
                     error,
                 } => {
                     if let Some(err) = error {
-                        app.show_toast(&err);
+                        app.report_store_install(&err);
                     } else if !dir_path.is_empty() {
                         let info = inspect_unpacked_extension(Path::new(&dir_path)).ok();
                             app.extensions.retain(|e| e.id != ext_id);
@@ -4829,7 +4868,7 @@ pub fn run(initial_url: Option<String>) {
                         app.push_overlay_state();
                         app.save_all();
                             app.sync_all_extensions();
-                            app.show_toast(&format!("Installed extension {name}"));
+                            app.report_store_install(&format!("Installed extension {name}"));
                     }
                 }
                 EngineEvent::RevealStartup => app.reveal_window_once(),

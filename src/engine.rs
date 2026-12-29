@@ -1240,6 +1240,7 @@ pub fn run_edit_command(webview: &WebView, command: &str) {
 
 pub fn install_extension_from_store_async(
     input: String,
+    engine_version: String,
     extensions_root: std::path::PathBuf,
     proxy: tao::event_loop::EventLoopProxy<EngineEvent>,
 ) {
@@ -1257,7 +1258,7 @@ pub fn install_extension_from_store_async(
             return;
         };
         let crx_url = format!(
-            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0.6778.204&acceptformat=crx3&x=id%3D{ext_id}%26installsource%3Dondemand%26uc"
+            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion={engine_version}&acceptformat=crx3&x=id%3D{ext_id}%26installsource%3Dondemand%26uc"
         );
         let bytes = match fetch_http_bytes(&crx_url, 64 * 1024 * 1024) {
             Ok(b) => b,
@@ -1274,6 +1275,22 @@ pub fn install_extension_from_store_async(
                 return;
             }
         };
+        crate::store::log_line(&format!(
+            "Extension {ext_id}: engine {engine_version}, downloaded {} bytes",
+            bytes.len()
+        ));
+        if bytes.is_empty() {
+            let _ = proxy.send_event(EngineEvent::ExtensionInstallDone {
+                ext_id,
+                name: String::new(),
+                version: String::new(),
+                description: String::new(),
+                dir_path: String::new(),
+                store_url: Some(input),
+                error: Some("The Web Store sent an empty download".into()),
+            });
+            return;
+        }
         let zip_slice = match parse_crx3_zip(&bytes) {
             Ok(z) => z,
             Err(e) => {

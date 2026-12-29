@@ -15,7 +15,10 @@ const STORE_BUTTON_JS: &str = r#"
     addBtn.addEventListener('click', function(e) {
       if (e.isTrusted) post({ type: 'installFromStore' });
     });
+    var shownPath = '';
     var syncAddBtn = function() {
+      // A different listing gets a fresh label, not the last one's result.
+      if (location.pathname !== shownPath) { shownPath = location.pathname; addBtn.textContent = 'Add to Sift'; }
       var onItem = /^\/detail\/(?:[^\/]+\/)?[a-p]{32}\/?$/.test(location.pathname);
       if (onItem && !addBtn.isConnected && document.body) document.body.appendChild(addBtn);
       else if (!onItem && addBtn.isConnected) addBtn.remove();
