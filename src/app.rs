@@ -43,9 +43,9 @@ use crate::scripts;
 use crate::shield::{normalize_host, strip_click_ids, Shield};
 use crate::state::{
     build_suggestions, display_host_or_url, extract_unread_count, prune_archived_tabs,
-    resolve_input, ArchivedTab, Bookmark, ClosedTab, ExtensionItem,
-    HistoryEntry, HomeTile, PinFolder, Profile, SessionFile, Space, SplitPair,
-    Suggestion, Tab, TabGroup, Veil,
+    normalize_bookmark_folder, reconcile_bookmark_folders, resolve_input, ArchivedTab, Bookmark,
+    ClosedTab, ExtensionItem, HistoryEntry, HomeTile, PinFolder, Profile, SessionFile, Space,
+    SplitPair, Suggestion, Tab, TabGroup, Veil, DEFAULT_BOOKMARK_FOLDER,
 };
 use crate::store;
 use crate::ui;
@@ -94,10 +94,12 @@ struct App {
     popup_height: f64,
     popup_pos: Option<(f64, f64)>,
     popup_private: bool,
+    popup_drag: Option<(f64, f64, f64, f64)>,
 
     prefs: Preferences,
     session: SessionFile,
     bookmarks: Vec<Bookmark>,
+    bookmark_folders: Vec<String>,
     history: Vec<HistoryEntry>,
     downloads: Vec<crate::state::DownloadItem>,
     hidden: HashMap<String, Vec<Veil>>,
@@ -258,6 +260,10 @@ impl App {
         }
         store::save_json("session.json", &session);
         store::save_json(&store::scoped_store_name("bookmarks", &pid), &self.bookmarks);
+        store::save_json(
+            &store::scoped_store_name("bookmark-folders", &pid),
+            &self.bookmark_folders,
+        );
         store::save_json(&store::scoped_store_name("history", &pid), &self.history);
         store::save_json("downloads.json", &self.downloads);
         store::save_json("hidden.json", &self.hidden);
@@ -400,8 +406,7 @@ impl App {
         let active_internal = active_tab.map(|t| t.is_internal()).unwrap_or(false);
         let show_bm = self.prefs.bookmarks_bar
             && !self.prefs.bookmarks_side
-            && (!self.prefs.bookmarks_new_tab_only || active_blank)
-            && !self.bookmarks.is_empty();
+            && (!self.prefs.bookmarks_new_tab_only || active_blank);
         if show_bm {
             top_h += 30.0;
         }
@@ -1339,6 +1344,7 @@ impl App {
             _ => None,
         };
         self.popup_private = self.active_tab().is_some_and(|t| t.private);
+        self.popup_drag = None;
         if let Ok(mut ctx) = self.filter_ctx.write() {
             ctx.tab_urls.insert(POPUP_ID.into(), url);
         }
@@ -1355,6 +1361,7 @@ impl App {
             return;
         }
         self.popup_wv = None;
+        self.popup_drag = None;
         if let Some(prev) = self.popup_stack.pop() {
             self.popup_width = prev.width;
             self.popup_height = prev.height;
@@ -1383,6 +1390,7 @@ impl App {
         self.popup_wv = None;
         self.popup_stack.clear();
         self.popup_pos = None;
+        self.popup_drag = None;
         if let Ok(mut ctx) = self.filter_ctx.write() {
             ctx.tab_urls.remove(POPUP_ID);
         }
@@ -1564,6 +1572,7 @@ impl App {
             "tabGroups": self.session.tab_groups,
             "splits": self.session.splits,
             "bookmarks": self.bookmarks,
+            "bookmarkFolders": self.bookmark_folders,
             "downloads": self.downloads,
             "homeTiles": self.session.home_tiles,
             "findOpen": self.find_open,
@@ -1650,6 +1659,7 @@ impl App {
             "hiddenRules": hidden_rules,
             "currentSiteCss": site_css,
             "bookmarks": self.bookmarks,
+            "bookmarkFolders": self.bookmark_folders,
             "history": self.history,
             "downloads": self.downloads,
             "archivedTabs": self.session.archived_tabs,
@@ -2122,20 +2132,100 @@ impl App {
             self.bookmarks.remove(pos);
             self.show_toast("Removed bookmark");
         } else {
-            self.bookmarks.insert(
-                0,
-                Bookmark {
-                    id: Uuid::new_v4().to_string(),
-                    title: tab.display_title(),
-                    url: tab.url,
-                    folder: "Bookmarks".into(),
-                    created_at: Utc::now(),
-                },
-            );
+            self.add_bookmark_entry(tab.display_title(), tab.url, DEFAULT_BOOKMARK_FOLDER);
+            self.reveal_bookmarks_bar();
             self.show_toast("Bookmarked");
         }
         self.push_chrome_state();
         self.save_all();
+    }
+
+    fn reveal_bookmarks_bar(&mut self) {
+        if !self.prefs.bookmarks_bar {
+            self.prefs.bookmarks_bar = true;
+            self.layout_webviews();
+        }
+    }
+
+    fn ensure_bookmark_folder(&mut self, name: &str) -> String {
+        let folder = normalize_bookmark_folder(name);
+        if !self.bookmark_folders.iter().any(|f| f == &folder) {
+            self.bookmark_folders.push(folder.clone());
+        }
+        folder
+    }
+
+    fn add_bookmark_entry(&mut self, title: String, url: String, folder: &str) {
+        let folder = self.ensure_bookmark_folder(folder);
+        let title = if title.trim().is_empty() {
+            url.clone()
+        } else {
+            title.trim().to_string()
+        };
+        if let Some(existing) = self.bookmarks.iter_mut().find(|b| b.url == url) {
+            existing.title = title;
+            existing.folder = folder;
+            return;
+        }
+        self.bookmarks.insert(
+            0,
+            Bookmark {
+                id: Uuid::new_v4().to_string(),
+                title,
+                url,
+                folder,
+                created_at: Utc::now(),
+            },
+        );
+    }
+
+    fn normalize_bookmark_url(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let with_scheme = if trimmed.contains("://") {
+            trimmed.to_string()
+        } else {
+            format!("https://{trimmed}")
+        };
+        url::Url::parse(&with_scheme)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| u.to_string())
+    }
+
+    fn handle_popup_ipc(&mut self, raw: &str) {
+        let Ok(msg) = serde_json::from_str::<Value>(raw) else { return };
+        match msg.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+            "siftPopupClose" => self.close_popup(),
+            "siftPopupDrag" => {
+                let phase = msg.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+                let x = msg.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let y = msg.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                match phase {
+                    "start" => {
+                        let card = self.card_logical_rect();
+                        let (px, py, _, _) = place_popup(
+                            card,
+                            (self.popup_width, self.popup_height),
+                            self.popup_pos,
+                        );
+                        self.popup_pos = Some((px, py));
+                        self.popup_drag = Some((x, y, px, py));
+                    }
+                    "move" => {
+                        if let Some((sx, sy, ox, oy)) = self.popup_drag {
+                            self.popup_pos = Some((ox + (x - sx), oy + (y - sy)));
+                            self.layout_webviews();
+                        }
+                    }
+                    "end" => self.popup_drag = None,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
     }
 
     fn switch_space(&mut self, space_id: &str) {
@@ -2709,17 +2799,14 @@ impl App {
                 if let Some(id) = msg.get("tabId").and_then(|v| v.as_str()) {
                     if let Some(t) = self.session.tabs.iter().find(|t| t.id == id).cloned() {
                         if !t.is_blank() {
-                            self.bookmarks.insert(
-                                0,
-                                Bookmark {
-                                    id: Uuid::new_v4().to_string(),
-                                    title: t.display_title(),
-                                    url: t.url,
-                                    folder: "Bookmarks".into(),
-                                    created_at: Utc::now(),
-                                },
+                            self.add_bookmark_entry(
+                                t.display_title(),
+                                t.url,
+                                DEFAULT_BOOKMARK_FOLDER,
                             );
+                            self.reveal_bookmarks_bar();
                             self.show_toast("Bookmarked");
+                            self.push_chrome_state();
                             self.save_all();
                         }
                     }
@@ -3188,6 +3275,72 @@ impl App {
                 self.bookmark_active_tab();
                 self.push_overlay_state();
             }
+            "addBookmark" => {
+                let title = msg.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let folder = msg
+                    .get("folder")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(DEFAULT_BOOKMARK_FOLDER);
+                let Some(url) = msg
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .and_then(Self::normalize_bookmark_url)
+                else {
+                    self.show_toast("Enter a valid website address");
+                    return;
+                };
+                self.add_bookmark_entry(title, url, folder);
+                self.reveal_bookmarks_bar();
+                self.close_overlay();
+                self.show_toast("Bookmark saved");
+                self.push_chrome_state();
+                self.save_all();
+            }
+            "createBookmarkFolder" => {
+                let name = normalize_bookmark_folder(
+                    msg.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                );
+                if name == DEFAULT_BOOKMARK_FOLDER
+                    && msg.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty()
+                {
+                    self.show_toast("Enter a folder name");
+                    return;
+                }
+                self.ensure_bookmark_folder(&name);
+                self.reveal_bookmarks_bar();
+                self.close_overlay();
+                self.show_toast(&format!("Folder “{name}” created"));
+                self.push_chrome_state();
+                self.save_all();
+            }
+            "moveBookmark" => {
+                if let (Some(id), Some(folder)) = (
+                    msg.get("id").and_then(|v| v.as_str()),
+                    msg.get("folder").and_then(|v| v.as_str()),
+                ) {
+                    let folder = self.ensure_bookmark_folder(folder);
+                    if let Some(bookmark) = self.bookmarks.iter_mut().find(|b| b.id == id) {
+                        bookmark.folder = folder;
+                        self.push_chrome_state();
+                        self.save_all();
+                    }
+                }
+            }
+            "removeBookmarkFolder" => {
+                if let Some(name) = msg.get("name").and_then(|v| v.as_str()) {
+                    let name = normalize_bookmark_folder(name);
+                    if name != DEFAULT_BOOKMARK_FOLDER {
+                        self.bookmark_folders.retain(|f| f != &name);
+                        for bookmark in &mut self.bookmarks {
+                            if normalize_bookmark_folder(&bookmark.folder) == name {
+                                bookmark.folder = DEFAULT_BOOKMARK_FOLDER.into();
+                            }
+                        }
+                        self.push_chrome_state();
+                        self.save_all();
+                    }
+                }
+            }
             "removeBookmark" => {
                 if let Some(id) = msg.get("id").and_then(|v| v.as_str()) {
                     self.bookmarks.retain(|b| b.id != id);
@@ -3230,6 +3383,8 @@ impl App {
                         }
                     }
                 }
+                reconcile_bookmark_folders(&mut self.bookmark_folders, &self.bookmarks);
+                self.reveal_bookmarks_bar();
                 self.show_toast(&format!("Imported {added} bookmarks"));
                 self.push_chrome_state();
                 self.save_all();
@@ -3357,6 +3512,7 @@ impl App {
                         bm_added += 1;
                     }
                 }
+                reconcile_bookmark_folders(&mut self.bookmark_folders, &self.bookmarks);
                 let mut ext_added = 0usize;
                 for dir in ext_dirs {
                     if let Ok(info) = inspect_unpacked_extension(&dir) {
@@ -3658,6 +3814,10 @@ impl App {
     fn switch_profile(&mut self, profile_id: &str) {
         let old_pid = self.active_profile_id();
         store::save_json(&store::scoped_store_name("bookmarks", &old_pid), &self.bookmarks);
+        store::save_json(
+            &store::scoped_store_name("bookmark-folders", &old_pid),
+            &self.bookmark_folders,
+        );
         store::save_json(&store::scoped_store_name("history", &old_pid), &self.history);
 
         self.session.active_profile_id = profile_id.to_string();
@@ -3687,6 +3847,9 @@ impl App {
         }
 
         self.bookmarks = store::load_json(&store::scoped_store_name("bookmarks", profile_id));
+        self.bookmark_folders =
+            store::load_json(&store::scoped_store_name("bookmark-folders", profile_id));
+        reconcile_bookmark_folders(&mut self.bookmark_folders, &self.bookmarks);
         self.history = store::load_json(&store::scoped_store_name("history", profile_id));
         self.layout_webviews();
         self.push_chrome_state();
@@ -3934,6 +4097,11 @@ impl App {
             "hides_reload" => {
                 if let Some(v) = b {
                     self.prefs.hides_reload = v;
+                }
+            }
+            "hides_bookmarks_door" => {
+                if let Some(v) = b {
+                    self.prefs.hides_bookmarks_door = v;
                 }
             }
             "home_theme" => {
@@ -4523,6 +4691,14 @@ fn build_popup(
         .with_default_context_menus(false)
         .with_browser_accelerator_keys(false)
         .with_initialization_script(&init_js)
+        .with_ipc_handler({
+            let proxy_ipc = host.proxy.clone();
+            move |req| {
+                let _ = proxy_ipc.send_event(EngineEvent::PopupIpc {
+                    raw: req.body().to_string(),
+                });
+            }
+        })
         .with_navigation_handler(move |nav_url| {
             if let Ok(mut ctx) = filter_nav.write() {
                 ctx.tab_urls.insert(POPUP_ID.into(), nav_url.clone());
@@ -4629,6 +4805,9 @@ pub fn run(initial_url: Option<String>) {
         .unwrap_or_else(|| session.active_profile_id.clone());
 
     let bookmarks: Vec<Bookmark> = store::load_json(&store::scoped_store_name("bookmarks", &active_pid));
+    let mut bookmark_folders: Vec<String> =
+        store::load_json(&store::scoped_store_name("bookmark-folders", &active_pid));
+    reconcile_bookmark_folders(&mut bookmark_folders, &bookmarks);
     let history: Vec<HistoryEntry> = store::load_json(&store::scoped_store_name("history", &active_pid));
     let downloads: Vec<crate::state::DownloadItem> = store::load_json("downloads.json");
     let hidden: HashMap<String, Vec<Veil>> = store::load_json("hidden.json");
@@ -4765,9 +4944,11 @@ pub fn run(initial_url: Option<String>) {
         popup_height: DEFAULT_SIGN_IN_HEIGHT,
         popup_pos: None,
         popup_private: false,
+        popup_drag: None,
         prefs,
         session,
         bookmarks,
+        bookmark_folders,
         history,
         downloads,
         hidden,
@@ -4847,6 +5028,7 @@ pub fn run(initial_url: Option<String>) {
                 EngineEvent::PopupOpened { url, width, height, x, y } => {
                     app.show_popup(url, width, height, x, y)
                 }
+                EngineEvent::PopupIpc { raw } => app.handle_popup_ipc(&raw),
                 EngineEvent::PopupNavigated { url } => {
                     if app.popup_wv.is_some() {
                         if let Ok(mut ctx) = app.filter_ctx.write() {

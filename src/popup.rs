@@ -93,16 +93,74 @@ pub fn popup_init_script(shield_css: &str) -> String {
     }}
   }} catch (e) {{}}
   var css = {css_lit};
-  if (!css) return;
-  try {{
-    var sheet = new CSSStyleSheet();
-    sheet.replaceSync(css);
-    document.adoptedStyleSheets = document.adoptedStyleSheets.concat([sheet]);
-  }} catch (e) {{
-    var style = document.createElement('style');
-    style.textContent = css;
-    (document.documentElement || document.head).appendChild(style);
+  if (css) {{
+    try {{
+      var sheet = new CSSStyleSheet();
+      sheet.replaceSync(css);
+      document.adoptedStyleSheets = document.adoptedStyleSheets.concat([sheet]);
+    }} catch (e) {{
+      var style = document.createElement('style');
+      style.textContent = css;
+      (document.documentElement || document.head).appendChild(style);
+    }}
   }}
+  if (window.__siftPopupChrome) return;
+  window.__siftPopupChrome = true;
+  function post(msg) {{
+    try {{ window.ipc.postMessage(JSON.stringify(msg)); }} catch (e) {{}}
+  }}
+  function installBar() {{
+    if (!document.documentElement || document.getElementById('sift-popup-bar')) return;
+    var bar = document.createElement('div');
+    bar.id = 'sift-popup-bar';
+    bar.setAttribute('style', 'position:fixed;top:0;left:0;right:0;height:32px;z-index:2147483647;display:flex;align-items:center;gap:8px;padding:0 8px 0 12px;background:#1c1c1f;color:#f3f3f3;font:12px/32px system-ui,sans-serif;cursor:move;user-select:none;box-sizing:border-box;');
+    var title = document.createElement('span');
+    title.id = 'sift-popup-title';
+    title.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+    title.textContent = document.title || location.hostname || 'Popup';
+    var close = document.createElement('button');
+    close.type = 'button';
+    close.textContent = '×';
+    close.title = 'Close';
+    close.setAttribute('style', 'width:22px;height:22px;border:0;border-radius:6px;background:transparent;color:inherit;font-size:16px;cursor:pointer;');
+    close.addEventListener('click', function(e) {{
+      e.preventDefault();
+      e.stopPropagation();
+      post({{ type: 'siftPopupClose' }});
+      try {{ window.close(); }} catch (err) {{}}
+    }});
+    bar.appendChild(title);
+    bar.appendChild(close);
+    document.documentElement.appendChild(bar);
+    document.documentElement.style.paddingTop = '32px';
+    var dragging = false;
+    bar.addEventListener('pointerdown', function(e) {{
+      if (e.button !== 0 || (e.target && e.target.closest && e.target.closest('button'))) return;
+      dragging = true;
+      try {{ bar.setPointerCapture(e.pointerId); }} catch (err) {{}}
+      post({{ type: 'siftPopupDrag', phase: 'start', x: e.screenX, y: e.screenY }});
+    }});
+    bar.addEventListener('pointermove', function(e) {{
+      if (!dragging) return;
+      post({{ type: 'siftPopupDrag', phase: 'move', x: e.screenX, y: e.screenY }});
+    }});
+    function endDrag(e) {{
+      if (!dragging) return;
+      dragging = false;
+      post({{ type: 'siftPopupDrag', phase: 'end', x: e.screenX, y: e.screenY }});
+    }}
+    bar.addEventListener('pointerup', endDrag);
+    bar.addEventListener('pointercancel', endDrag);
+  }}
+  installBar();
+  document.addEventListener('DOMContentLoaded', installBar);
+  try {{
+    var titleEl = document.querySelector('title');
+    if (titleEl) new MutationObserver(function() {{
+      var label = document.getElementById('sift-popup-title');
+      if (label) label.textContent = document.title || location.hostname || 'Popup';
+    }}).observe(titleEl, {{ childList: true }});
+  }} catch (e) {{}}
 }})();"#
     )
 }
@@ -155,5 +213,13 @@ mod tests {
         assert!(placed.0 >= 100.0 && placed.1 >= 50.0);
         let pinned = place_popup((0.0, 0.0, 400.0, 400.0), (300.0, 300.0), Some((900.0, 900.0)));
         assert_eq!(pinned, (100.0, 100.0, 300.0, 300.0));
+    }
+
+    #[test]
+    fn popup_script_installs_a_drag_bar() {
+        let js = popup_init_script("");
+        assert!(js.contains("sift-popup-bar"));
+        assert!(js.contains("siftPopupDrag"));
+        assert!(js.contains("siftPopupClose"));
     }
 }

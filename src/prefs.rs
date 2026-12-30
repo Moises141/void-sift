@@ -432,7 +432,7 @@ impl Default for Preferences {
             hides_profile_door: false,
             glyph: GlyphMode::Icons,
             high_contrast_text: false,
-            bookmarks_bar: false,
+            bookmarks_bar: true,
             bookmarks_side: false,
             bookmarks_icons_only: false,
             bookmarks_new_tab_only: false,

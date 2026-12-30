@@ -101,6 +101,7 @@ pub enum EngineEvent {
         y: Option<f64>,
     },
     PopupNavigated { url: String },
+    PopupIpc { raw: String },
     PopupClosed,
     ChromeIpc { raw: String },
     Accelerator { vk: u16, ctrl: bool, shift: bool, alt: bool },

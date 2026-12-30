@@ -943,7 +943,9 @@
     height: 30px;
     padding: 0 12px;
     gap: 6px;
-    overflow-x: auto;
+    overflow: visible;
+    position: relative;
+    z-index: 8;
   }
   #stage-bookmarks.shown { display: flex; }
 
@@ -999,6 +1001,25 @@
     background: var(--hover);
     color: var(--ink);
   }
+  .bm-folder { position: relative; }
+  .bm-drop {
+    display: none;
+    position: absolute;
+    top: 26px;
+    left: 0;
+    min-width: 180px;
+    max-width: 280px;
+    max-height: 240px;
+    overflow-y: auto;
+    background: var(--ground);
+    border: 1px solid var(--hairline);
+    border-radius: 8px;
+    box-shadow: var(--shadow-soft);
+    padding: 4px;
+    z-index: 40;
+  }
+  .bm-folder.open .bm-drop { display: flex; flex-direction: column; gap: 2px; }
+  .bm-drop .bm-chip { width: 100%; justify-content: flex-start; }
 
   #card-shell {
     flex: 1;
@@ -2104,6 +2125,7 @@ const ICON_PATHS = {
   pause: '<path d="M9 6v12M15 6v12"/>',
   play: '<path d="m7 5 11 7-11 7z"/>',
   bookmark: '<path d="M6 4h12v16l-6-4-6 4z"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   settings: '<path d="M4 7h16M4 17h16M9 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0M13 17a2 2 0 1 0 4 0 2 2 0 1 0-4 0"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
@@ -2374,6 +2396,58 @@ function renderAddressLine(container, active) {
 // =========================================================================
 // Main Chrome Render
 // =========================================================================
+let openBmFolder = '';
+
+function bookmarkFoldersOf(s) {
+  const folders = (s.bookmarkFolders && s.bookmarkFolders.length) ? s.bookmarkFolders.slice() : ['Bookmarks'];
+  for (const b of (s.bookmarks || [])) {
+    const name = (b.folder || 'Bookmarks').trim() || 'Bookmarks';
+    if (!folders.includes(name)) folders.push(name);
+  }
+  return folders;
+}
+
+function bookmarkChipHtml(b, iconsOnly) {
+  const fav = faviconUrlFor(b.url);
+  const ch = esc((b.title || b.url).charAt(0).toUpperCase());
+  const glyph = fav
+    ? `<span class="tab-glyph has-img" style="width:13px;height:13px;font-size:9px"><img src="${esc(fav)}" style="width:13px;height:13px" onerror="this.parentElement.classList.remove('has-img');this.replaceWith(document.createTextNode('${ch}'))"></span>`
+    : `<span class="tab-glyph" style="width:13px;height:13px;font-size:9px">${ch}</span>`;
+  return `
+    <button class="bm-chip" data-bm-url="${esc(b.url)}" title="${esc(b.title)} — ${esc(b.url)}">
+      ${glyph}
+      ${iconsOnly ? '' : `<span>${esc(b.title)}</span>`}
+    </button>`;
+}
+
+function renderBookmarkBarHtml(s) {
+  const folders = bookmarkFoldersOf(s);
+  const bookmarks = s.bookmarks || [];
+  const loose = bookmarks.filter(b => ((b.folder || 'Bookmarks').trim() || 'Bookmarks') === 'Bookmarks');
+  const folderHtml = folders.filter(name => name !== 'Bookmarks').map(name => {
+    const kids = bookmarks.filter(b => ((b.folder || '').trim() || 'Bookmarks') === name);
+    const open = openBmFolder === name ? ' open' : '';
+    return `
+      <div class="bm-folder${open}" data-bm-folder="${esc(name)}">
+        <button class="bm-chip" data-bm-folder-toggle="${esc(name)}" title="${esc(name)}">
+          ${ico('folder', 12)}
+          <span>${esc(name)}</span>
+        </button>
+        <div class="bm-drop">
+          ${kids.length ? kids.map(b => bookmarkChipHtml(b, false)).join('') : `<div style="padding:8px;color:var(--muted);font-size:12px">Empty folder</div>`}
+        </div>
+      </div>`;
+  }).join('');
+  return `
+    ${loose.slice(0, 18).map(b => bookmarkChipHtml(b, s.prefs.bookmarks_icons_only)).join('')}
+    ${folderHtml}`;
+}
+
+function bookmarkFolderOptions(selected) {
+  const folders = bookmarkFoldersOf(STATE || { bookmarks: [], bookmarkFolders: ['Bookmarks'] });
+  return folders.map(name => `<option value="${esc(name)}" ${name === selected ? 'selected' : ''}>${esc(name)}</option>`).join('');
+}
+
 function renderAll(s) {
   STATE = s;
   applyThemeAndLayout(s);
@@ -2462,19 +2536,8 @@ function renderAll(s) {
   const stageBm = document.getElementById('stage-bookmarks');
   const sideBm = document.getElementById('side-bookmarks-slot');
   const showBmBar = s.prefs.bookmarks_bar && (!s.prefs.bookmarks_new_tab_only || (active && !active.url));
-  if (showBmBar && s.bookmarks.length > 0) {
-    const bmHtml = s.bookmarks.slice(0, 18).map(b => {
-      const fav = faviconUrlFor(b.url);
-      const ch = esc((b.title || b.url).charAt(0).toUpperCase());
-      const glyph = fav
-        ? `<span class="tab-glyph has-img" style="width:13px;height:13px;font-size:9px"><img src="${esc(fav)}" style="width:13px;height:13px" onerror="this.parentElement.classList.remove('has-img');this.replaceWith(document.createTextNode('${ch}'))"></span>`
-        : `<span class="tab-glyph" style="width:13px;height:13px;font-size:9px">${ch}</span>`;
-      return `
-      <button class="bm-chip" data-bm-url="${esc(b.url)}" title="${esc(b.title)} — ${esc(b.url)}">
-        ${glyph}
-        ${s.prefs.bookmarks_icons_only ? '' : `<span>${esc(b.title)}</span>`}
-      </button>`;
-    }).join('');
+  if (showBmBar) {
+    const bmHtml = renderBookmarkBarHtml(s);
     if (s.prefs.bookmarks_side && s.prefs.tabs_layout !== 'top') {
       sideBm.innerHTML = `<div style="display:flex;flex-wrap:wrap;gap:2px;padding:0 2px 6px 2px">${bmHtml}</div>`;
       stageBm.classList.remove('shown'); stageBm.innerHTML = '';
@@ -2670,7 +2733,7 @@ function renderAll(s) {
         </button>
       </div>`).join('');
     document.getElementById('top-foot-group').innerHTML = `
-      <button class="icon-btn" onclick="post({action:'openInternalTab',url:'sift://bookmarks'})" title="Bookmarks">${ico('bookmark')}</button>
+      <button class="icon-btn" id="top-bookmarks" onclick="post({action:'openInternalTab',url:'sift://bookmarks'})" title="Bookmarks">${ico('bookmark')}</button>
       <button class="icon-btn" onclick="post({action:'openInternalTab',url:'sift://history'})" title="History">${ico('clock')}</button>
       <button class="icon-btn" onclick="post({action:'openInternalTab',url:'sift://settings'})" title="Settings">${ico('settings')}</button>`;
   }
@@ -3217,6 +3280,43 @@ function renderOverlay() {
     return;
   }
 
+  if (m === 'addBookmark') {
+    const active = STATE && STATE.tabs.find(t => t.id === STATE.activeTabId);
+    const curUrl = (active && active.url && !active.url.startsWith('sift://')) ? active.url : '';
+    const curTitle = (active && (active.custom_name || active.title)) || '';
+    host.innerHTML = `
+      <div class="pop-card" onclick="event.stopPropagation()">
+        <div class="pop-head"><span style="font-weight:600;font-size:14px">Add website</span></div>
+        <div style="display:flex;flex-direction:column;gap:8px">
+          <input id="bm-title" class="s-input" placeholder="Name" value="${esc(curTitle)}">
+          <input id="bm-url" class="s-input" placeholder="https://example.com" value="${esc(curUrl)}">
+          <select id="bm-folder" class="s-input">${bookmarkFolderOptions('Bookmarks')}</select>
+          <div style="display:flex;justify-content:flex-end;gap:6px;margin-top:4px">
+            <button class="pill-btn" onclick="closeOverlay()">Cancel</button>
+            <button class="pill-btn primary" onclick="post({action:'addBookmark',title:document.getElementById('bm-title').value,url:document.getElementById('bm-url').value,folder:document.getElementById('bm-folder').value})">Add</button>
+          </div>
+        </div>
+      </div>`;
+    document.getElementById('bm-url').focus();
+    return;
+  }
+
+  if (m === 'addBookmarkFolder') {
+    host.innerHTML = `
+      <div class="pop-card" onclick="event.stopPropagation()">
+        <div class="pop-head"><span style="font-weight:600;font-size:14px">New bookmark folder</span></div>
+        <div style="display:flex;flex-direction:column;gap:8px">
+          <input id="bm-folder-name" class="s-input" placeholder="Folder name (e.g. Work or Reading)">
+          <div style="display:flex;justify-content:flex-end;gap:6px;margin-top:4px">
+            <button class="pill-btn" onclick="closeOverlay()">Cancel</button>
+            <button class="pill-btn primary" onclick="post({action:'createBookmarkFolder',name:document.getElementById('bm-folder-name').value})">Create</button>
+          </div>
+        </div>
+      </div>`;
+    document.getElementById('bm-folder-name').focus();
+    return;
+  }
+
   if (m === 'addFolder') {
     host.innerHTML = `
       <div class="pop-card" onclick="event.stopPropagation()">
@@ -3626,7 +3726,36 @@ function renderPanelListHtml(kind, data) {
   }
   if (kind === 'bookmarks') {
     const bms = src.bookmarks || [];
-    const items = bms.filter(b => b.title.toLowerCase().includes(q) || b.url.toLowerCase().includes(q));
+    const folders = bookmarkFoldersOf(src);
+    const items = bms.filter(b => b.title.toLowerCase().includes(q) || b.url.toLowerCase().includes(q) || (b.folder || '').toLowerCase().includes(q));
+    const grouped = folders.map(name => {
+      const kids = items.filter(b => ((b.folder || 'Bookmarks').trim() || 'Bookmarks') === name);
+      if (q && !kids.length && !name.toLowerCase().includes(q)) return '';
+      return `
+        <div style="margin-bottom:14px">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin:0 0 6px 2px">
+            <div style="font-size:12px;font-weight:600;color:var(--muted)">${ico('folder', 12)} ${esc(name)}</div>
+            ${name !== 'Bookmarks' ? `<button class="pill-btn" style="height:22px;font-size:11px" onclick="post({action:'removeBookmarkFolder',name:${jsArg(name)}})">Delete folder</button>` : ''}
+          </div>
+          ${kids.length ? kids.map(b => {
+            const fav = faviconUrlFor(b.url);
+            const ch = esc((b.title || b.url).charAt(0).toUpperCase());
+            const glyph = fav
+              ? `<span class="sug-glyph" style="background:transparent"><img src="${esc(fav)}" loading="lazy" style="width:14px;height:14px;border-radius:3px" onerror="this.parentElement.style.background='';this.replaceWith(document.createTextNode('${ch}'))"></span>`
+              : `<span class="sug-glyph">${ch}</span>`;
+            return `
+            <div class="list-item" onclick="post({action:'navigate',url:${jsArg(b.url)}})">
+              ${glyph}
+              <div style="flex:1;min-width:0">
+                <div style="font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(b.title)}</div>
+                <div style="font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(b.url)}</div>
+              </div>
+              <select class="s-input" style="width:120px;height:26px;font-size:11px" onclick="event.stopPropagation()" onchange="post({action:'moveBookmark',id:${jsArg(b.id)},folder:this.value})">${bookmarkFolderOptions((b.folder || 'Bookmarks').trim() || 'Bookmarks')}</select>
+              <button class="sug-del" title="Remove bookmark" onclick="event.stopPropagation();post({action:'removeBookmark',id:${jsArg(b.id)}})">${ico('close', 11)}</button>
+            </div>`;
+          }).join('') : `<div style="padding:10px 4px;color:var(--muted);font-size:12px">No sites in this folder</div>`}
+        </div>`;
+    }).join('');
     return `
       <div class="ws-head">
         <div>
@@ -3634,28 +3763,15 @@ function renderPanelListHtml(kind, data) {
           <div style="font-size:12px;color:var(--muted);margin-top:2px">${bms.length} saved bookmark${bms.length === 1 ? '' : 's'}</div>
         </div>
         <div style="display:flex;gap:6px">
+          <button class="pill-btn" onclick="post({action:'openOverlay',mode:'addBookmark'})">Add site</button>
+          <button class="pill-btn" onclick="post({action:'openOverlay',mode:'addBookmarkFolder'})">New folder</button>
           <button class="pill-btn" onclick="post({action:'importBookmarks'})">Import</button>
           <button class="pill-btn" onclick="post({action:'exportBookmarks'})">Export</button>
         </div>
       </div>
       <input id="panel-filter" class="s-input" style="margin-bottom:12px" placeholder="Search bookmarks..." value="${esc(listFilter)}" oninput="listFilter=this.value;if(STATE)renderInternalWorkspace('bookmarks',STATE)">
       <div class="ws-scroll">
-        ${items.length ? items.map(b => {
-          const fav = faviconUrlFor(b.url);
-          const ch = esc((b.title || b.url).charAt(0).toUpperCase());
-          const glyph = fav
-            ? `<span class="sug-glyph" style="background:transparent"><img src="${esc(fav)}" loading="lazy" style="width:14px;height:14px;border-radius:3px" onerror="this.parentElement.style.background='';this.replaceWith(document.createTextNode('${ch}'))"></span>`
-            : `<span class="sug-glyph">${ch}</span>`;
-          return `
-          <div class="list-item" onclick="post({action:'navigate',url:${jsArg(b.url)}})">
-            ${glyph}
-            <div style="flex:1;min-width:0">
-              <div style="font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(b.title)}</div>
-              <div style="font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(b.url)}</div>
-            </div>
-            <button class="sug-del" title="Remove bookmark" onclick="event.stopPropagation();post({action:'removeBookmark',id:${jsArg(b.id)}})">${ico('close', 11)}</button>
-          </div>`;
-        }).join('') : `<div style="padding:36px;text-align:center;color:var(--muted)">No bookmarks match</div>`}
+        ${grouped || `<div style="padding:36px;text-align:center;color:var(--muted)">No bookmarks match</div>`}
       </div>`;
   }
   if (kind === 'history') {
@@ -4643,6 +4759,31 @@ document.addEventListener('contextmenu', (e) => {
     return;
   }
 
+  const bmBar = e.target.closest('#stage-bookmarks, #side-bookmarks-slot, #btn-bookmarks, #top-bookmarks');
+  if (bmBar) {
+    const chip = e.target.closest('[data-bm-url]');
+    const folder = e.target.closest('[data-bm-folder]');
+    const barOn = !!STATE.prefs.bookmarks_bar;
+    const doorOn = !STATE.prefs.hides_bookmarks_door;
+    let html = `
+      <button class="ctx-item" onclick="post({action:'openOverlay',mode:'addBookmark'});hideCtx()"><span>Add page…</span></button>
+      <button class="ctx-item" onclick="post({action:'openOverlay',mode:'addBookmarkFolder'});hideCtx()"><span>Add folder…</span></button>`;
+    if (chip) {
+      html = `
+      <button class="ctx-item" onclick="post({action:'navigate',url:${jsArg(chip.dataset.bmUrl)}});hideCtx()"><span>Open</span></button>
+      <div class="ctx-sep"></div>` + html;
+    } else if (folder) {
+      html += `<div class="ctx-sep"></div>
+      <button class="ctx-item" onclick="post({action:'removeBookmarkFolder',name:${jsArg(folder.dataset.bmFolder)}});hideCtx()"><span>Delete folder</span></button>`;
+    }
+    html += `<div class="ctx-sep"></div>
+      <button class="ctx-item" onclick="post({action:'openInternalTab',url:'sift://bookmarks'});hideCtx()"><span>Open bookmarks manager</span></button>
+      <button class="ctx-item" onclick="togglePref('bookmarks_bar', ${!barOn});hideCtx()"><span>${barOn ? 'Hide bookmark bar' : 'Show bookmark bar'}</span></button>
+      <button class="ctx-item" onclick="togglePref('hides_bookmarks_door', ${doorOn});hideCtx()"><span>${doorOn ? 'Hide all bookmarks button' : 'Show all bookmarks button'}</span></button>`;
+    openContextMenuAt(e.clientX, e.clientY, html, { kind: 'bookmarks' });
+    return;
+  }
+
   const folderEl = e.target.closest('[data-toggle-folder]');
   if (folderEl) {
     const fid = folderEl.dataset.toggleFolder;
@@ -4664,11 +4805,15 @@ document.addEventListener('contextmenu', (e) => {
     return;
   }
 
+  const activeTab = STATE.tabs.find(t => t.id === STATE.activeTabId);
+  const pinLabel = activeTab && activeTab.pinned ? 'Unpin Tab' : 'Pin Tab';
   openContextMenuAt(e.clientX, e.clientY, `
     <button class="ctx-item" onclick="post({action:'newTab'});hideCtx()"><span>New Tab</span><span class="ctx-key">Ctrl+T</span></button>
     <button class="ctx-item" onclick="post({action:'shortcut',key:'n',shift:true,alt:false});hideCtx()"><span>New Private Tab</span><span class="ctx-key">Ctrl+Shift+N</span></button>
     <button class="ctx-item" onclick="post({action:'reopenClosedTab'});hideCtx()"><span>Reopen Closed Tab</span><span class="ctx-key">Ctrl+Shift+T</span></button>
-  `, { kind: 'blank' });
+    ${activeTab ? `<div class="ctx-sep"></div>
+    <button class="ctx-item" data-ctx-act="togglePin"><span>${pinLabel}</span></button>` : ''}
+  `, { kind: 'tabBar', tabId: activeTab ? activeTab.id : null });
 });
 
 function hideCtx() {
@@ -4787,6 +4932,14 @@ document.addEventListener('click', (e) => {
 
   const actBtn = e.target.closest('[data-act]');
   if (actBtn) { post({ action: actBtn.dataset.act }); return; }
+
+  const bmFolderToggle = e.target.closest('[data-bm-folder-toggle]');
+  if (bmFolderToggle) {
+    const name = bmFolderToggle.dataset.bmFolderToggle;
+    openBmFolder = openBmFolder === name ? '' : name;
+    if (STATE) renderAll(STATE);
+    return;
+  }
 
   const bmChip = e.target.closest('[data-bm-url]');
   if (bmChip) { post({ action: 'navigate', url: bmChip.dataset.bmUrl }); return; }

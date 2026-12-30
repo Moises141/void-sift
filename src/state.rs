@@ -249,6 +249,33 @@ pub struct Bookmark {
     pub created_at: DateTime<Utc>,
 }
 
+pub const DEFAULT_BOOKMARK_FOLDER: &str = "Bookmarks";
+
+pub fn normalize_bookmark_folder(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        DEFAULT_BOOKMARK_FOLDER.into()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+pub fn reconcile_bookmark_folders(folders: &mut Vec<String>, bookmarks: &[Bookmark]) {
+    if !folders.iter().any(|f| f == DEFAULT_BOOKMARK_FOLDER) {
+        folders.insert(0, DEFAULT_BOOKMARK_FOLDER.into());
+    }
+    for folder in folders.iter_mut() {
+        *folder = normalize_bookmark_folder(folder);
+    }
+    folders.dedup();
+    for bookmark in bookmarks {
+        let name = normalize_bookmark_folder(&bookmark.folder);
+        if !folders.iter().any(|f| f == &name) {
+            folders.push(name);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub url: String,
@@ -813,5 +840,20 @@ mod tests {
         assert_eq!(archived[0].id, "recent");
 
         assert_eq!(Profile::personal().webview_profile_name(), "Default");
+    }
+
+    #[test]
+    fn reconciles_bookmark_folders_from_saved_sites() {
+        let bookmarks = vec![Bookmark {
+            id: "1".into(),
+            title: "Docs".into(),
+            url: "https://example.com".into(),
+            folder: "Work".into(),
+            created_at: chrono::Utc::now(),
+        }];
+        let mut folders = Vec::new();
+        reconcile_bookmark_folders(&mut folders, &bookmarks);
+        assert_eq!(folders, vec!["Bookmarks".to_string(), "Work".to_string()]);
+        assert_eq!(normalize_bookmark_folder("  "), "Bookmarks");
     }
 }
