@@ -93,7 +93,13 @@ pub enum EngineEvent {
     DownloadStarted { id: String, url: String, filename: String, save_path: String },
     DownloadFinished { url: String, path: Option<String>, success: bool },
     PageMessage { tab_id: String, raw: String },
-    PopupOpened { url: String },
+    PopupOpened {
+        url: String,
+        width: f64,
+        height: f64,
+        x: Option<f64>,
+        y: Option<f64>,
+    },
     PopupNavigated { url: String },
     PopupClosed,
     ChromeIpc { raw: String },
@@ -402,6 +408,7 @@ pub fn attach_accelerator_hook(
 }
 
 /// Reports a popup's `window.close()`, which sign-in pages use when finished.
+/// The app closes the popup slot, not Peek.
 pub fn attach_popup_close_hook(
     webview: &WebView,
     proxy: tao::event_loop::EventLoopProxy<EngineEvent>,

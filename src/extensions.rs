@@ -6,6 +6,23 @@
 //!
 //! This file is deliberately free of dependencies so the rules are easy to test.
 
+/// Action popups are the extension's toolbar UI. Options pages stay full tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtensionPage {
+    ActionPopup,
+    Options,
+}
+
+impl ExtensionPage {
+    pub fn from_request(page: &str) -> Self {
+        if page == "options" {
+            Self::Options
+        } else {
+            Self::ActionPopup
+        }
+    }
+}
+
 /// What the user wants for one extension.
 #[derive(Debug, Clone)]
 pub struct Wanted {
@@ -110,5 +127,11 @@ mod tests {
     #[test]
     fn unknown_extensions_are_left_alone() {
         assert!(plan(&[], &has(true), false).is_empty());
+    }
+
+    #[test]
+    fn options_pages_are_not_action_popups() {
+        assert_eq!(ExtensionPage::from_request("popup"), ExtensionPage::ActionPopup);
+        assert_eq!(ExtensionPage::from_request("options"), ExtensionPage::Options);
     }
 }

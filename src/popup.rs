@@ -1,7 +1,21 @@
-//! Decides which `window.open` requests may become a sign-in popup.
+//! Decides which `window.open` requests may become a sign-in popup, and how
+//! popup overlays are sized and placed.
 //!
 //! Matching looks only at the real host and path, so a provider name placed in
 //! a query string or a look-alike domain does not qualify.
+
+/// Shield, hooks, and layout use this ID. It is distinct from Peek's `sift-peek`.
+pub const POPUP_ID: &str = "sift-popup";
+
+pub const DEFAULT_SIGN_IN_WIDTH: f64 = 480.0;
+pub const DEFAULT_SIGN_IN_HEIGHT: f64 = 640.0;
+pub const DEFAULT_EXTENSION_WIDTH: f64 = 380.0;
+pub const DEFAULT_EXTENSION_HEIGHT: f64 = 560.0;
+
+const MIN_POPUP_WIDTH: f64 = 240.0;
+const MIN_POPUP_HEIGHT: f64 = 240.0;
+const MAX_POPUP_WIDTH: f64 = 1200.0;
+const MAX_POPUP_HEIGHT: f64 = 1000.0;
 
 pub fn is_sign_in_popup(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else { return false };
@@ -22,9 +36,81 @@ pub fn is_sign_in_popup(url: &str) -> bool {
     }
 }
 
+/// Uses the size from `window.open` when the page asked for one, otherwise the fallback.
+pub fn clamp_popup_size(
+    width: Option<f64>,
+    height: Option<f64>,
+    fallback_w: f64,
+    fallback_h: f64,
+) -> (f64, f64) {
+    let w = width
+        .filter(|v| v.is_finite() && *v >= 120.0)
+        .unwrap_or(fallback_w)
+        .clamp(MIN_POPUP_WIDTH, MAX_POPUP_WIDTH);
+    let h = height
+        .filter(|v| v.is_finite() && *v >= 120.0)
+        .unwrap_or(fallback_h)
+        .clamp(MIN_POPUP_HEIGHT, MAX_POPUP_HEIGHT);
+    (w, h)
+}
+
+/// Places a popup over the page card. Requested coordinates are treated as
+/// offsets inside the main window and then kept on the card.
+pub fn place_popup(
+    card: (f64, f64, f64, f64),
+    size: (f64, f64),
+    requested: Option<(f64, f64)>,
+) -> (f64, f64, f64, f64) {
+    let (cx, cy, cw, ch) = card;
+    let w = size.0.min(cw.max(MIN_POPUP_WIDTH));
+    let h = size.1.min(ch.max(MIN_POPUP_HEIGHT));
+    let (mut x, mut y) = match requested {
+        Some((rx, ry)) if rx.is_finite() && ry.is_finite() => (rx, ry),
+        _ => (cx + (cw - w) * 0.5, cy + (ch - h) * 0.5),
+    };
+    let max_x = (cx + cw - w).max(cx);
+    let max_y = (cy + ch - h).max(cy);
+    x = x.clamp(cx, max_x);
+    y = y.clamp(cy, max_y);
+    (x, y, w, h)
+}
+
+/// Captures the opener WebView2 assigned when this view was created as a popup.
+/// Script cannot invent a new opener; it can only keep the engine-provided one.
+pub fn popup_init_script(shield_css: &str) -> String {
+    let css_lit = serde_json::to_string(shield_css).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"(function() {{
+  try {{
+    var captured = window.opener;
+    if (captured) {{
+      Object.defineProperty(window, 'opener', {{
+        configurable: true,
+        enumerable: true,
+        get: function() {{ return captured; }},
+        set: function() {{}}
+      }});
+    }}
+  }} catch (e) {{}}
+  var css = {css_lit};
+  if (!css) return;
+  try {{
+    var sheet = new CSSStyleSheet();
+    sheet.replaceSync(css);
+    document.adoptedStyleSheets = document.adoptedStyleSheets.concat([sheet]);
+  }} catch (e) {{
+    var style = document.createElement('style');
+    style.textContent = css;
+    (document.documentElement || document.head).appendChild(style);
+  }}
+}})();"#
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_sign_in_popup as ok;
+    use super::*;
 
     #[test]
     fn real_sign_in_pages_qualify() {
@@ -43,5 +129,31 @@ mod tests {
         assert!(!ok("https://evil.example/myoauth2page"));
         assert!(!ok("http://accounts.google.com/"));
         assert!(!ok("https://github.com/loginfake"));
+    }
+
+    #[test]
+    fn honors_requested_popup_size_with_fallback() {
+        assert_eq!(
+            clamp_popup_size(Some(520.0), Some(700.0), DEFAULT_SIGN_IN_WIDTH, DEFAULT_SIGN_IN_HEIGHT),
+            (520.0, 700.0)
+        );
+        assert_eq!(
+            clamp_popup_size(None, None, DEFAULT_SIGN_IN_WIDTH, DEFAULT_SIGN_IN_HEIGHT),
+            (DEFAULT_SIGN_IN_WIDTH, DEFAULT_SIGN_IN_HEIGHT)
+        );
+        assert_eq!(
+            clamp_popup_size(Some(40.0), Some(40.0), DEFAULT_SIGN_IN_WIDTH, DEFAULT_SIGN_IN_HEIGHT),
+            (DEFAULT_SIGN_IN_WIDTH, DEFAULT_SIGN_IN_HEIGHT)
+        );
+    }
+
+    #[test]
+    fn keeps_popup_on_the_page_card() {
+        let placed = place_popup((100.0, 50.0, 800.0, 600.0), (480.0, 640.0), None);
+        assert_eq!(placed.2, 480.0);
+        assert_eq!(placed.3, 600.0);
+        assert!(placed.0 >= 100.0 && placed.1 >= 50.0);
+        let pinned = place_popup((0.0, 0.0, 400.0, 400.0), (300.0, 300.0), Some((900.0, 900.0)));
+        assert_eq!(pinned, (100.0, 100.0, 300.0, 300.0));
     }
 }

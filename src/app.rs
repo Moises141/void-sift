@@ -50,8 +50,11 @@ use crate::state::{
 use crate::store;
 use crate::ui;
 
-use crate::extensions::Wanted;
-use crate::popup::is_sign_in_popup;
+use crate::extensions::{ExtensionPage, Wanted};
+use crate::popup::{
+    clamp_popup_size, is_sign_in_popup, place_popup, popup_init_script, DEFAULT_EXTENSION_HEIGHT,
+    DEFAULT_EXTENSION_WIDTH, DEFAULT_SIGN_IN_HEIGHT, DEFAULT_SIGN_IN_WIDTH, POPUP_ID,
+};
 use std::cell::RefCell;
 use std::num::NonZeroIsize;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
@@ -60,6 +63,13 @@ use wry::raw_window_handle::{HandleError, HasWindowHandle, Win32WindowHandle, Wi
 const PRIVATE_PROFILE: &str = "sift_private";
 const UI_PROFILE: &str = "sift_ui";
 const PEEK_ID: &str = "sift-peek";
+
+struct StackedPopup {
+    webview: WebView,
+    width: f64,
+    height: f64,
+    pos: Option<(f64, f64)>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingPreview {
@@ -78,6 +88,12 @@ struct App {
     tab_wvs: HashMap<String, WebView>,
     peek_wv: Option<WebView>,
     peek_url: Option<String>,
+    popup_wv: Option<WebView>,
+    popup_stack: Vec<StackedPopup>,
+    popup_width: f64,
+    popup_height: f64,
+    popup_pos: Option<(f64, f64)>,
+    popup_private: bool,
 
     prefs: Preferences,
     session: SessionFile,
@@ -518,6 +534,23 @@ impl App {
                 bring_webview_to_front(pwv);
             }
         }
+
+        for stacked in &self.popup_stack {
+            let _ = stacked.webview.set_visible(false);
+        }
+        if let Some(popup) = &self.popup_wv {
+            let show_popup = self.overlay_mode.is_none() && !self.page_ctx_open;
+            let (px, py, pw, ph) = place_popup(
+                (cx, cy, cw, ch),
+                (self.popup_width, self.popup_height),
+                self.popup_pos,
+            );
+            let _ = popup.set_bounds(Self::make_rect(px, py, pw, ph));
+            let _ = popup.set_visible(show_popup);
+            if show_popup {
+                bring_webview_to_front(popup);
+            }
+        }
     }
 
     fn ensure_tab_webview(&mut self, tab_id: &str) {
@@ -599,6 +632,7 @@ impl App {
             window: self.main_window.hwnd(),
             private: tab.private,
             profile_name: profile_name.clone(),
+            space_id: tab.space_id.clone(),
             filter_ctx: self.filter_ctx.clone(),
             proxy: self.proxy.clone(),
         };
@@ -634,23 +668,7 @@ impl App {
                 true
             })
             .with_new_window_req_handler(move |url, features| {
-                if is_sign_in_popup(&url) {
-                    // Sift builds the popup so it gets the same protection as
-                    // a tab. If that fails it stays closed.
-                    return match build_popup(&popup_host, features.opener.environment) {
-                        Some(webview) => {
-                            let _ = popup_host.proxy.send_event(EngineEvent::PopupOpened { url });
-                            NewWindowResponse::Create { webview }
-                        }
-                        None => NewWindowResponse::Deny,
-                    };
-                }
-                let _ = proxy_nw.send_event(EngineEvent::OpenLinkInTab {
-                    url,
-                    space_id: space_nw.clone(),
-                    background: false,
-                });
-                NewWindowResponse::Deny
+                handle_new_window(&popup_host, &proxy_nw, &space_nw, url, features)
             })
             .with_download_started_handler(move |url, dest| {
                 let filename = dest
@@ -754,6 +772,12 @@ impl App {
         for (tab_id, wv) in &self.tab_wvs {
             let private = self.session.tabs.iter().any(|t| &t.id == tab_id && t.private);
             self.sync_extensions(wv, private);
+        }
+        if let Some(popup) = &self.popup_wv {
+            self.sync_extensions(popup, self.popup_private);
+        }
+        for popup in &self.popup_stack {
+            self.sync_extensions(&popup.webview, self.popup_private);
         }
     }
 
@@ -1016,6 +1040,7 @@ impl App {
             }
             self.site_strip_open = false;
             self.close_peek();
+            self.close_all_popups();
             self.layout_webviews();
             self.push_chrome_state();
         }
@@ -1266,16 +1291,125 @@ impl App {
         self.push_chrome_state();
     }
 
-    /// Shows a sign-in popup in the Peek panel.
-    fn show_popup(&mut self, url: String) {
+    /// Shows a sign-in or extension popup in its own slot, leaving the opener tab visible.
+    fn show_popup(&mut self, url: String, width: f64, height: f64, x: Option<f64>, y: Option<f64>) {
         let Some(popup) = PENDING_POPUP.with(|p| p.borrow_mut().take()) else { return };
-        self.close_peek();
+        if let Some(prev) = self.popup_wv.take() {
+            let _ = prev.set_visible(false);
+            self.popup_stack.push(StackedPopup {
+                webview: prev,
+                width: self.popup_width,
+                height: self.popup_height,
+                pos: self.popup_pos,
+            });
+        }
         let look = if self.effective_dark() { Look::Dark } else { Look::Light };
+        let dark = self.effective_dark();
+        let _ = popup.set_background_color(if dark { (15, 15, 18, 255) } else { (255, 255, 255, 255) });
         set_preferred_color_scheme(&popup, look);
-        self.peek_url = Some(url);
-        self.peek_wv = Some(popup);
+        self.popup_width = width;
+        self.popup_height = height;
+        self.popup_pos = match (x, y) {
+            (Some(px), Some(py)) => Some((px, py)),
+            _ => None,
+        };
+        self.popup_private = self.active_tab().is_some_and(|t| t.private);
+        if let Ok(mut ctx) = self.filter_ctx.write() {
+            ctx.tab_urls.insert(POPUP_ID.into(), url);
+        }
+        self.sync_extensions(&popup, self.popup_private);
+        self.popup_wv = Some(popup);
         self.layout_webviews();
-        self.push_chrome_state();
+        if let Some(popup) = &self.popup_wv {
+            let _ = popup.focus();
+        }
+    }
+
+    fn close_popup(&mut self) {
+        if self.popup_wv.is_none() && self.popup_stack.is_empty() {
+            return;
+        }
+        self.popup_wv = None;
+        if let Some(prev) = self.popup_stack.pop() {
+            self.popup_width = prev.width;
+            self.popup_height = prev.height;
+            self.popup_pos = prev.pos;
+            self.popup_wv = Some(prev.webview);
+        } else {
+            self.popup_pos = None;
+            if let Ok(mut ctx) = self.filter_ctx.write() {
+                ctx.tab_urls.remove(POPUP_ID);
+            }
+        }
+        self.layout_webviews();
+        if let Some(popup) = &self.popup_wv {
+            let _ = popup.focus();
+        } else if let Some(aid) = self.active_tab_id() {
+            if let Some(wv) = self.tab_wvs.get(&aid) {
+                let _ = wv.focus();
+            }
+        }
+    }
+
+    fn close_all_popups(&mut self) {
+        if self.popup_wv.is_none() && self.popup_stack.is_empty() {
+            return;
+        }
+        self.popup_wv = None;
+        self.popup_stack.clear();
+        self.popup_pos = None;
+        if let Ok(mut ctx) = self.filter_ctx.write() {
+            ctx.tab_urls.remove(POPUP_ID);
+        }
+        self.layout_webviews();
+    }
+
+    fn open_extension_action_popup(&mut self, url: &str) {
+        self.close_all_popups();
+        let private = self.active_tab().is_some_and(|t| t.private);
+        let profile_name = if private {
+            PRIVATE_PROFILE.to_string()
+        } else {
+            let space_profile = self
+                .session
+                .spaces
+                .iter()
+                .find(|s| s.id == self.active_space_id())
+                .map(|s| s.profile_id.clone())
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| self.session.active_profile_id.clone());
+            self.profile_by_id(&space_profile).webview_profile_name()
+        };
+        let host = PopupHost {
+            window: self.main_window.hwnd(),
+            private,
+            profile_name: profile_name.clone(),
+            space_id: self.active_space_id(),
+            filter_ctx: self.filter_ctx.clone(),
+            proxy: self.proxy.clone(),
+        };
+        let (width, height) = clamp_popup_size(
+            None,
+            None,
+            DEFAULT_EXTENSION_WIDTH,
+            DEFAULT_EXTENSION_HEIGHT,
+        );
+        if build_popup(
+            &host,
+            self.env.clone(),
+            url,
+            Some(width),
+            Some(height),
+            None,
+            None,
+            true,
+        )
+        .is_some()
+        {
+            self.show_popup(url.to_string(), width, height, None, None);
+        } else {
+            self.show_toast("Could not open the extension popup");
+        }
     }
 
     fn close_peek(&mut self) {
@@ -1331,6 +1465,10 @@ impl App {
         self.overlay_backdrop_snap = None;
         self.push_overlay_state();
         self.layout_webviews();
+        if let Some(popup) = &self.popup_wv {
+            let _ = popup.focus();
+            return;
+        }
         if let Some(pwv) = &self.peek_wv {
             let _ = pwv.focus();
             return;
@@ -1607,6 +1745,10 @@ impl App {
             self.close_overlay();
             return;
         }
+        if self.popup_wv.is_some() {
+            self.close_popup();
+            return;
+        }
         if self.peek_wv.is_some() {
             self.close_peek();
             return;
@@ -1732,6 +1874,8 @@ impl App {
             ("w", false, false) => {
                 if self.overlay_mode.is_some() {
                     self.close_overlay();
+                } else if self.popup_wv.is_some() {
+                    self.close_popup();
                 } else if self.peek_wv.is_some() {
                     self.close_peek();
                 } else if let Some(aid) = self.active_tab_id() {
@@ -1960,6 +2104,7 @@ impl App {
                 .insert(space_id.to_string(), fid);
         }
         self.close_peek();
+        self.close_all_popups();
         self.layout_webviews();
         self.push_chrome_state();
         self.save_all();
@@ -3287,20 +3432,28 @@ impl App {
             }
             "openExtensionPage" => {
                 let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let options = msg.get("page").and_then(|v| v.as_str()) == Some("options");
+                let kind = ExtensionPage::from_request(
+                    msg.get("page").and_then(|v| v.as_str()).unwrap_or("popup"),
+                );
                 let url = self
                     .extensions
                     .iter()
                     .find(|e| e.id == id && e.enabled && !e.removed && !e.native_id.is_empty())
                     .and_then(|e| {
-                        let page = if options { &e.options_page } else { &e.popup_page };
+                        let page = match kind {
+                            ExtensionPage::Options => &e.options_page,
+                            ExtensionPage::ActionPopup => &e.popup_page,
+                        };
                         page.as_ref().map(|p| format!("chrome-extension://{}/{p}", e.native_id))
                     });
-                match url {
-                    Some(url) => {
+                match (kind, url) {
+                    (ExtensionPage::Options, Some(url)) => {
                         self.open_new_tab(&url, None, false, true);
                     }
-                    None => self.show_toast("Open a web page first so the extension can load"),
+                    (ExtensionPage::ActionPopup, Some(url)) => {
+                        self.open_extension_action_popup(&url);
+                    }
+                    (_, None) => self.show_toast("Open a web page first so the extension can load"),
                 }
             }
             "createProfile" => {
@@ -3560,6 +3713,15 @@ impl App {
                     if let Some(pwv) = &self.peek_wv {
                         let _ = pwv.set_theme(wt);
                         set_preferred_color_scheme(pwv, scheme_look);
+                    }
+                    if let Some(popup) = &self.popup_wv {
+                        let _ = popup.set_theme(wt);
+                        let _ = popup.set_background_color(tab_bg);
+                        set_preferred_color_scheme(popup, scheme_look);
+                    }
+                    for popup in &self.popup_stack {
+                        let _ = popup.webview.set_theme(wt);
+                        set_preferred_color_scheme(&popup.webview, scheme_look);
                     }
                 }
             }
@@ -4192,10 +4354,12 @@ fn unwrap_page_message(body: &str, key: &str) -> Option<String> {
 }
 
 /// What a tab's popup handler needs; it runs outside `App`.
+#[derive(Clone)]
 struct PopupHost {
     window: isize,
     private: bool,
     profile_name: String,
+    space_id: String,
     filter_ctx: Arc<RwLock<FilterContext>>,
     proxy: tao::event_loop::EventLoopProxy<EngineEvent>,
 }
@@ -4213,28 +4377,123 @@ thread_local! {
     static PENDING_POPUP: RefCell<Option<WebView>> = const { RefCell::new(None) };
 }
 
-/// Creates the webview for a sign-in popup. It keeps the opener's environment
-/// and profile, which `window.opener` needs, and gets the Shield but no
-/// message channel.
-fn build_popup(host: &PopupHost, env: ICoreWebView2Environment) -> Option<ICoreWebView2> {
+fn handle_new_window(
+    host: &PopupHost,
+    proxy_nw: &tao::event_loop::EventLoopProxy<EngineEvent>,
+    space_id: &str,
+    url: String,
+    features: wry::NewWindowFeatures,
+) -> NewWindowResponse {
+    if is_sign_in_popup(&url) {
+        // Sift builds the popup so it gets the same protection as
+        // a tab. If that fails it stays closed.
+        let size = features.size.map(|s| (s.width, s.height));
+        let pos = features.position.map(|p| (p.x, p.y));
+        let (width, height) = clamp_popup_size(
+            size.map(|s| s.0),
+            size.map(|s| s.1),
+            DEFAULT_SIGN_IN_WIDTH,
+            DEFAULT_SIGN_IN_HEIGHT,
+        );
+        return match build_popup(
+            host,
+            features.opener.environment,
+            &url,
+            Some(width),
+            Some(height),
+            pos.map(|p| p.0),
+            pos.map(|p| p.1),
+            false,
+        ) {
+            Some(webview) => {
+                let _ = host.proxy.send_event(EngineEvent::PopupOpened {
+                    url,
+                    width,
+                    height,
+                    x: pos.map(|p| p.0),
+                    y: pos.map(|p| p.1),
+                });
+                NewWindowResponse::Create { webview }
+            }
+            None => NewWindowResponse::Deny,
+        };
+    }
+    let _ = proxy_nw.send_event(EngineEvent::OpenLinkInTab {
+        url,
+        space_id: space_id.to_string(),
+        background: false,
+    });
+    NewWindowResponse::Deny
+}
+
+/// Creates the webview for a sign-in or extension popup. It keeps the opener's
+/// environment and profile, which `window.opener` needs, applies the Shield,
+/// and does not share Peek's webview ID.
+fn build_popup(
+    host: &PopupHost,
+    env: ICoreWebView2Environment,
+    url: &str,
+    width: Option<f64>,
+    height: Option<f64>,
+    x: Option<f64>,
+    y: Option<f64>,
+    load_url: bool,
+) -> Option<ICoreWebView2> {
+    let (pw, ph) = clamp_popup_size(
+        width,
+        height,
+        DEFAULT_SIGN_IN_WIDTH,
+        DEFAULT_SIGN_IN_HEIGHT,
+    );
+    let shield_css = {
+        let page_host = url::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_string()));
+        host.filter_ctx
+            .read()
+            .ok()
+            .map(|ctx| ctx.shield.cosmetic_css_for(page_host.as_deref()))
+            .unwrap_or_default()
+    };
+    let init_js = popup_init_script(&shield_css);
     let filter_nav = host.filter_ctx.clone();
     let proxy_nav = host.proxy.clone();
-    let popup = WebViewBuilder::new()
+    let nested_host = host.clone();
+    let nested_proxy = host.proxy.clone();
+    let nested_space = host.space_id.clone();
+    let mut builder = WebViewBuilder::new()
         .with_environment(env.clone())
         .with_incognito(host.private)
         .with_profile_name(&host.profile_name)
-        .with_bounds(App::make_rect(0.0, 0.0, 480.0, 640.0))
+        .with_bounds(App::make_rect(x.unwrap_or(0.0), y.unwrap_or(0.0), pw, ph))
+        .with_browser_extensions_enabled(true)
+        .with_devtools(true)
+        .with_default_context_menus(false)
         .with_browser_accelerator_keys(false)
-        .with_navigation_handler(move |url| {
+        .with_initialization_script(&init_js)
+        .with_navigation_handler(move |nav_url| {
             if let Ok(mut ctx) = filter_nav.write() {
-                ctx.tab_urls.insert(PEEK_ID.into(), url.clone());
+                ctx.tab_urls.insert(POPUP_ID.into(), nav_url.clone());
             }
-            let _ = proxy_nav.send_event(EngineEvent::PopupNavigated { url });
+            let _ = proxy_nav.send_event(EngineEvent::PopupNavigated { url: nav_url });
             true
         })
-        .build_as_child(host)
-        .ok()?;
-    attach_tab_com_hooks(PEEK_ID.into(), &popup, &env, host.filter_ctx.clone(), host.proxy.clone());
+        .with_new_window_req_handler(move |nested_url, features| {
+            handle_new_window(&nested_host, &nested_proxy, &nested_space, nested_url, features)
+        });
+    // Sign-in popups are navigated by WebView2 after SetNewWindow. Extension
+    // action popups are opened by Sift, so they need the URL here.
+    if load_url {
+        builder = builder.with_url(url);
+    }
+    let popup = builder.build_as_child(host).ok()?;
+    attach_tab_com_hooks(
+        POPUP_ID.into(),
+        &popup,
+        &env,
+        host.filter_ctx.clone(),
+        host.proxy.clone(),
+    );
     attach_popup_close_hook(&popup, host.proxy.clone());
     let core = popup.webview();
     PENDING_POPUP.with(|p| *p.borrow_mut() = Some(popup));
@@ -4448,6 +4707,12 @@ pub fn run(initial_url: Option<String>) {
         tab_wvs: HashMap::new(),
         peek_wv: None,
         peek_url: None,
+        popup_wv: None,
+        popup_stack: Vec::new(),
+        popup_width: DEFAULT_SIGN_IN_WIDTH,
+        popup_height: DEFAULT_SIGN_IN_HEIGHT,
+        popup_pos: None,
+        popup_private: false,
         prefs,
         session,
         bookmarks,
@@ -4523,14 +4788,17 @@ pub fn run(initial_url: Option<String>) {
                     }
                 }
                 EngineEvent::PageMessage { tab_id, raw } => app.handle_page_message(&tab_id, &raw),
-                EngineEvent::PopupOpened { url } => app.show_popup(url),
+                EngineEvent::PopupOpened { url, width, height, x, y } => {
+                    app.show_popup(url, width, height, x, y)
+                }
                 EngineEvent::PopupNavigated { url } => {
-                    if app.peek_wv.is_some() {
-                        app.peek_url = Some(url);
-                        app.push_chrome_state();
+                    if app.popup_wv.is_some() {
+                        if let Ok(mut ctx) = app.filter_ctx.write() {
+                            ctx.tab_urls.insert(POPUP_ID.into(), url);
+                        }
                     }
                 }
-                EngineEvent::PopupClosed => app.close_peek(),
+                EngineEvent::PopupClosed => app.close_popup(),
                 EngineEvent::Accelerator { vk, ctrl, shift, alt } => {
                     app.handle_vk_accelerator(vk, ctrl, shift, alt);
                 }
