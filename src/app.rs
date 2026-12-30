@@ -1,3 +1,9 @@
+use tao::platform::windows::WindowExtWindows as _;
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -20,11 +26,12 @@ use wry::{
 };
 
 use crate::engine::{
-    add_browser_extension_to_webview, apply_dwm_window_style, attach_accelerator_hook,
+    apply_dwm_window_style, attach_accelerator_hook,
     attach_tab_com_hooks, bring_webview_to_front, capture_preview_async, create_shared_environment,
     encode_png_data_url, fetch_rss_feed_async, fetch_suggestions_async, go_back, go_forward,
-    inspect_unpacked_extension, install_extension_from_store_async, manage_webview_extension,
-    query_renderer_memory_mb, query_total_tree_memory_mb, query_webview_favicon, reload,
+    inspect_unpacked_extension, install_extension_from_store_async, parse_store_extension_id, sync_profile_extensions, attach_popup_close_hook,
+    run_edit_command,
+    query_renderer_memory_mb, query_webview_favicon, reload,
     set_chrome_transparent, set_low_memory, set_muted, set_preferred_color_scheme,
     set_window_class_bg, set_zoom, stop_loading, trim_process_tree_working_set, EngineEvent,
     FilterContext, PreviewPurpose,
@@ -36,12 +43,33 @@ use crate::scripts;
 use crate::shield::{normalize_host, strip_click_ids, Shield};
 use crate::state::{
     build_suggestions, display_host_or_url, extract_unread_count, prune_archived_tabs,
-    resolve_input, ArchivedTab, Bookmark, ClosedTab, ContactCard, Credential, ExtensionItem,
-    HistoryEntry, HomeTile, PaymentCard, PinFolder, Profile, SessionFile, Space, SplitPair,
-    Suggestion, Tab, TabGroup, Veil,
+    normalize_bookmark_folder, reconcile_bookmark_folders, resolve_input, ArchivedTab, Bookmark,
+    ClosedTab, ExtensionItem, HistoryEntry, HomeTile, PinFolder, Profile, SessionFile, Space,
+    SplitPair, Suggestion, Tab, TabGroup, Veil, DEFAULT_BOOKMARK_FOLDER,
 };
 use crate::store;
 use crate::ui;
+
+use crate::extensions::{ExtensionPage, Wanted};
+use crate::popup::{
+    clamp_popup_size, is_sign_in_popup, place_popup, popup_init_script, DEFAULT_EXTENSION_HEIGHT,
+    DEFAULT_EXTENSION_WIDTH, DEFAULT_SIGN_IN_HEIGHT, DEFAULT_SIGN_IN_WIDTH, POPUP_ID,
+};
+use std::cell::{Cell, RefCell};
+use std::num::NonZeroIsize;
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
+use wry::raw_window_handle::{HandleError, HasWindowHandle, Win32WindowHandle, WindowHandle};
+
+const PRIVATE_PROFILE: &str = "sift_private";
+const UI_PROFILE: &str = "sift_ui";
+const PEEK_ID: &str = "sift-peek";
+
+struct StackedPopup {
+    webview: WebView,
+    width: f64,
+    height: f64,
+    pos: Option<(f64, f64)>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingPreview {
@@ -60,17 +88,22 @@ struct App {
     tab_wvs: HashMap<String, WebView>,
     peek_wv: Option<WebView>,
     peek_url: Option<String>,
+    popup_wv: Option<WebView>,
+    popup_stack: Vec<StackedPopup>,
+    popup_width: f64,
+    popup_height: f64,
+    popup_pos: Option<(f64, f64)>,
+    popup_private: bool,
+    popup_drag: Option<(f64, f64, f64, f64)>,
 
     prefs: Preferences,
     session: SessionFile,
     bookmarks: Vec<Bookmark>,
+    bookmark_folders: Vec<String>,
     history: Vec<HistoryEntry>,
     downloads: Vec<crate::state::DownloadItem>,
     hidden: HashMap<String, Vec<Veil>>,
     site_styles: HashMap<String, String>,
-    credentials: Vec<Credential>,
-    contact: ContactCard,
-    cards: Vec<PaymentCard>,
     extensions: Vec<ExtensionItem>,
 
     closed_tabs: Vec<ClosedTab>,
@@ -86,8 +119,12 @@ struct App {
     find_count: usize,
     page_ctx_open: bool,
     pending_page_ctx: Option<Value>,
-    pending_credential: Option<(String, String, String)>,
-    active_autofill_items: Vec<Value>,
+    /// Menu waiting for the UI to draw the page snapshot before the page hides.
+    page_ctx_awaiting: Option<u64>,
+    /// Tab and extension ID waiting for the user to confirm an install.
+    pending_store_install: Option<(String, String)>,
+    /// Tab whose "Add to Sift" button shows install progress.
+    store_install_tab: Option<String>,
 
     browser_sources: Vec<store::BrowserImportSource>,
     last_import_summary: Option<String>,
@@ -116,13 +153,10 @@ struct App {
     theme_image_shared: Arc<RwLock<Option<String>>>,
     window_revealed: bool,
     last_ram_trim_ts: i64,
-    verify_dir: Option<PathBuf>,
-    verify_log: Vec<Value>,
-    record_dir: Option<PathBuf>,
-    record_clip: String,
-    record_active: bool,
-    record_start: std::time::Instant,
-    record_timestamps: Vec<(u32, u64)>,
+    save_dirty: Cell<bool>,
+    save_scheduled: Cell<bool>,
+    chrome_dirty: Cell<bool>,
+    chrome_scheduled: Cell<bool>,
 }
 
 impl App {
@@ -202,18 +236,39 @@ impl App {
     }
 
     fn save_all(&self) {
+        self.save_dirty.set(true);
+        if self.save_scheduled.replace(true) {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = proxy.send_event(EngineEvent::FlushSave);
+        });
+    }
+
+    fn flush_save(&self) {
+        self.save_scheduled.set(false);
+        if !self.save_dirty.replace(false) {
+            return;
+        }
         let pid = self.active_profile_id();
         store::save_json("settings.json", &self.prefs);
-        store::save_json("session.json", &self.session);
+        let mut session = self.session.clone();
+        for tab in &mut session.tabs {
+            tab.favicon_data = None;
+        }
+        store::save_json("session.json", &session);
         store::save_json(&store::scoped_store_name("bookmarks", &pid), &self.bookmarks);
+        store::save_json(
+            &store::scoped_store_name("bookmark-folders", &pid),
+            &self.bookmark_folders,
+        );
         store::save_json(&store::scoped_store_name("history", &pid), &self.history);
         store::save_json("downloads.json", &self.downloads);
         store::save_json("hidden.json", &self.hidden);
         store::save_json("styles.json", &self.site_styles);
-        store::save_json("me.json", &self.contact);
         store::save_json("extensions.json", &self.extensions);
-        store::save_vault("vault.bin", &self.credentials);
-        store::save_vault("cards.bin", &self.cards);
     }
 
     fn sync_filter_context(&self) {
@@ -351,8 +406,7 @@ impl App {
         let active_internal = active_tab.map(|t| t.is_internal()).unwrap_or(false);
         let show_bm = self.prefs.bookmarks_bar
             && !self.prefs.bookmarks_side
-            && (!self.prefs.bookmarks_new_tab_only || active_blank)
-            && !self.bookmarks.is_empty();
+            && (!self.prefs.bookmarks_new_tab_only || active_blank);
         if show_bm {
             top_h += 30.0;
         }
@@ -509,6 +563,23 @@ impl App {
                 bring_webview_to_front(pwv);
             }
         }
+
+        for stacked in &self.popup_stack {
+            let _ = stacked.webview.set_visible(false);
+        }
+        if let Some(popup) = &self.popup_wv {
+            let show_popup = self.overlay_mode.is_none() && !self.page_ctx_open;
+            let (px, py, pw, ph) = place_popup(
+                (cx, cy, cw, ch),
+                (self.popup_width, self.popup_height),
+                self.popup_pos,
+            );
+            let _ = popup.set_bounds(Self::make_rect(px, py, pw, ph));
+            let _ = popup.set_visible(show_popup);
+            if show_popup {
+                bring_webview_to_front(popup);
+            }
+        }
     }
 
     fn ensure_tab_webview(&mut self, tab_id: &str) {
@@ -547,8 +618,10 @@ impl App {
         let site_css = self.site_css_for(host.as_deref());
         let dusk_active = self.is_dusk_active(host.as_deref());
 
+        // Only Sift's injected script knows this, so pages cannot forge messages.
+        let message_key = Uuid::new_v4().simple().to_string();
         let init_js = scripts::build_page_init_script(
-            &tab.id,
+            &message_key,
             &shield_css,
             yt_block,
             &curtain_css,
@@ -574,11 +647,31 @@ impl App {
         let proxy_dl1 = self.proxy.clone();
         let proxy_dl2 = self.proxy.clone();
 
+        let profile_name = if tab.private {
+            PRIVATE_PROFILE.to_string()
+        } else {
+            let prof_id = if space.profile_id.is_empty() {
+                &self.session.active_profile_id
+            } else {
+                &space.profile_id
+            };
+            self.profile_by_id(prof_id).webview_profile_name()
+        };
+        let popup_host = PopupHost {
+            window: self.main_window.hwnd(),
+            private: tab.private,
+            profile_name: profile_name.clone(),
+            space_id: tab.space_id.clone(),
+            filter_ctx: self.filter_ctx.clone(),
+            proxy: self.proxy.clone(),
+        };
+
         let mut builder = WebViewBuilder::new()
             .with_environment(self.env.clone())
             .with_bounds(Self::make_rect(cx, cy, cw, ch))
             .with_theme(self.wry_theme())
             .with_browser_extensions_enabled(true)
+            .with_devtools(true)
             .with_default_context_menus(false)
             .with_browser_accelerator_keys(false)
             .with_url(&tab.url)
@@ -603,24 +696,8 @@ impl App {
                 }
                 true
             })
-            .with_new_window_req_handler(move |url, _features| {
-                let lower = url.to_ascii_lowercase();
-                if lower.contains("accounts.google.com")
-                    || lower.contains("accounts.youtube.com")
-                    || lower.contains("/oauth")
-                    || lower.contains("oauth2")
-                    || lower.contains("login.microsoftonline.com")
-                    || lower.contains("appleid.apple.com")
-                    || lower.contains("github.com/login")
-                {
-                    return NewWindowResponse::Allow;
-                }
-                let _ = proxy_nw.send_event(EngineEvent::OpenLinkInTab {
-                    url,
-                    space_id: space_nw.clone(),
-                    background: false,
-                });
-                NewWindowResponse::Deny
+            .with_new_window_req_handler(move |url, features| {
+                handle_new_window(&popup_host, &proxy_nw, &space_nw, url, features)
             })
             .with_download_started_handler(move |url, dest| {
                 let filename = dest
@@ -656,39 +733,19 @@ impl App {
                 });
             })
             .with_ipc_handler(move |req| {
-                let _ = proxy_ipc.send_event(EngineEvent::PageMessage {
-                    raw: req.body().clone(),
-                });
-                let _ = &tid_ipc;
+                if let Some(raw) = unwrap_page_message(req.body(), &message_key) {
+                    let _ = proxy_ipc.send_event(EngineEvent::PageMessage {
+                        tab_id: tid_ipc.clone(),
+                        raw,
+                    });
+                }
             });
 
-        if tab.private {
-            builder = builder.with_incognito(true);
-        } else {
-            let prof_id = if space.profile_id.is_empty() {
-                &self.session.active_profile_id
-            } else {
-                &space.profile_id
-            };
-            let prof_name = self.profile_by_id(prof_id).webview_profile_name();
-            builder = builder.with_profile_name(&prof_name);
-        }
-
-        // Inject enabled unpacked Chromium content scripts if applicable
-        for ext in &self.extensions {
-            if ext.enabled && (!tab.private || ext.allow_private) && !ext.dir_path.is_empty() {
-                if let Ok(info) = inspect_unpacked_extension(Path::new(&ext.dir_path)) {
-                    for (_matches, js_files, _run_start) in info.content_scripts {
-                        for rel in js_files {
-                            let script_path = Path::new(&ext.dir_path).join(rel);
-                            if let Ok(code) = std::fs::read_to_string(&script_path) {
-                                builder = builder.with_initialization_script(&code);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // Private tabs use their own profile name, so turning an extension off
+        // for them can never turn it off for normal tabs.
+        builder = builder
+            .with_incognito(tab.private)
+            .with_profile_name(&profile_name);
 
         if let Ok(mut ctx) = self.filter_ctx.write() {
             ctx.tab_urls.insert(tab.id.clone(), tab.url.clone());
@@ -711,11 +768,45 @@ impl App {
             if tab.muted {
                 set_muted(&wv, true);
             }
+            self.sync_extensions(&wv, tab.private);
             self.tab_wvs.insert(tab.id.clone(), wv);
             if let Some(t) = self.session.tabs.iter_mut().find(|t| t.id == tab_id) {
                 t.is_live = true;
                 t.sleeping = false;
             }
+        }
+    }
+
+    fn sync_extensions(&self, webview: &WebView, private: bool) {
+        let wanted = self
+            .extensions
+            .iter()
+            .map(|e| Wanted {
+                item_id: e.id.clone(),
+                native_id: e.native_id.clone(),
+                dir_path: e.dir_path.clone(),
+                enabled: e.enabled,
+                allow_private: e.allow_private,
+                removed: e.removed,
+            })
+            .collect();
+        if let Err(e) = sync_profile_extensions(webview, wanted, private, self.proxy.clone()) {
+            self.show_toast(&format!("Extensions unavailable: {e}"));
+        }
+    }
+
+    /// Applies an extension change to every profile that has a tab open.
+    /// Other profiles catch up when their next tab is created.
+    fn sync_all_extensions(&self) {
+        for (tab_id, wv) in &self.tab_wvs {
+            let private = self.session.tabs.iter().any(|t| &t.id == tab_id && t.private);
+            self.sync_extensions(wv, private);
+        }
+        if let Some(popup) = &self.popup_wv {
+            self.sync_extensions(popup, self.popup_private);
+        }
+        for popup in &self.popup_stack {
+            self.sync_extensions(&popup.webview, self.popup_private);
         }
     }
 
@@ -978,6 +1069,7 @@ impl App {
             }
             self.site_strip_open = false;
             self.close_peek();
+            self.close_all_popups();
             self.layout_webviews();
             self.push_chrome_state();
         }
@@ -1087,6 +1179,54 @@ impl App {
         self.toggle_split_with(&right_id);
     }
 
+    /// The "Add to Sift" button on a Web Store page. The ID comes from the
+    /// webview's real address, never from the page's message.
+    fn confirm_store_install(&mut self, tab_id: &str) {
+        let Some(url) = self.tab_wvs.get(tab_id).and_then(|wv| wv.url().ok()) else {
+            return;
+        };
+        if !url.starts_with("https://chromewebstore.google.com/detail/") {
+            return;
+        }
+        let Some(ext_id) = parse_store_extension_id(&url) else {
+            return;
+        };
+        store::log_line(&format!("Add to Sift clicked for {ext_id}"));
+        self.pending_store_install = Some((tab_id.to_string(), ext_id));
+        self.open_overlay("confirmInstall", &url, false);
+    }
+
+    fn start_store_install(&mut self) {
+        let Some((tab_id, ext_id)) = self.pending_store_install.take() else {
+            return;
+        };
+        self.close_overlay();
+        self.store_install_tab = Some(tab_id);
+        self.report_store_install("Downloading\u{2026}");
+        // Google only serves builds that support the version we report.
+        let engine = wry::webview_version().unwrap_or_else(|_| "131.0.6778.204".into());
+        install_extension_from_store_async(
+            ext_id,
+            engine,
+            store::data_dir().join("extensions"),
+            self.proxy.clone(),
+        );
+    }
+
+    /// Toasts sit underneath web pages, so progress also goes on the
+    /// "Add to Sift" button that started the install.
+    fn report_store_install(&self, text: &str) {
+        store::log_line(&format!("Extension install: {text}"));
+        self.show_toast(text);
+        let Some(wv) = self.store_install_tab.as_ref().and_then(|id| self.tab_wvs.get(id)) else {
+            return;
+        };
+        let lit = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
+        let _ = wv.evaluate_script(&format!(
+            "{{const b=document.getElementById('sift-add-extension');if(b)b.textContent={lit};}}"
+        ));
+    }
+
     fn open_peek(&mut self, url: &str) {
         self.close_peek();
         if !self.prefs.peeks_links {
@@ -1125,14 +1265,39 @@ impl App {
         let py = cy + 14.0 + 36.0;
         let ph = (ch - 72.0).max(180.0);
         let proxy_nw = self.proxy.clone();
+        let filter_peek = self.filter_ctx.clone();
         let sid = self.active_space_id();
+        let private = self.active_tab().is_some_and(|t| t.private);
+        let profile_name = if private {
+            PRIVATE_PROFILE.to_string()
+        } else {
+            let space_profile = self
+                .session
+                .spaces
+                .iter()
+                .find(|s| s.id == sid)
+                .map(|s| s.profile_id.clone())
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| self.session.active_profile_id.clone());
+            self.profile_by_id(&space_profile).webview_profile_name()
+        };
         if let Ok(pwv) = WebViewBuilder::new()
             .with_environment(self.env.clone())
             .with_bounds(Self::make_rect(px, py, pw, ph))
             .with_theme(self.wry_theme())
+            .with_devtools(true)
             .with_default_context_menus(false)
             .with_browser_accelerator_keys(false)
             .with_url(url)
+            .with_initialization_script(scripts::SMOOTH_SCROLL_JS)
+            .with_incognito(private)
+            .with_profile_name(&profile_name)
+            .with_navigation_handler(move |u| {
+                if let Ok(mut ctx) = filter_peek.write() {
+                    ctx.tab_urls.insert(PEEK_ID.into(), u);
+                }
+                true
+            })
             .with_new_window_req_handler(move |u, _| {
                 let _ = proxy_nw.send_event(EngineEvent::OpenLinkInTab {
                     url: u,
@@ -1143,11 +1308,141 @@ impl App {
             })
             .build_as_child(&self.main_window)
         {
-            attach_accelerator_hook(&pwv, self.proxy.clone());
+            if let Ok(mut ctx) = self.filter_ctx.write() {
+                ctx.tab_urls.insert(PEEK_ID.into(), url.to_string());
+            }
+            attach_tab_com_hooks(PEEK_ID.into(), &pwv, &self.env, self.filter_ctx.clone(), self.proxy.clone());
+            let look = if self.effective_dark() { Look::Dark } else { Look::Light };
+            set_preferred_color_scheme(&pwv, look);
+            self.sync_extensions(&pwv, private);
             self.peek_wv = Some(pwv);
         }
         self.layout_webviews();
         self.push_chrome_state();
+    }
+
+    /// Shows a sign-in or extension popup in its own slot, leaving the opener tab visible.
+    fn show_popup(&mut self, url: String, width: f64, height: f64, x: Option<f64>, y: Option<f64>) {
+        let Some(popup) = PENDING_POPUP.with(|p| p.borrow_mut().take()) else { return };
+        if let Some(prev) = self.popup_wv.take() {
+            let _ = prev.set_visible(false);
+            self.popup_stack.push(StackedPopup {
+                webview: prev,
+                width: self.popup_width,
+                height: self.popup_height,
+                pos: self.popup_pos,
+            });
+        }
+        let look = if self.effective_dark() { Look::Dark } else { Look::Light };
+        let dark = self.effective_dark();
+        let _ = popup.set_background_color(if dark { (15, 15, 18, 255) } else { (255, 255, 255, 255) });
+        set_preferred_color_scheme(&popup, look);
+        self.popup_width = width;
+        self.popup_height = height;
+        self.popup_pos = match (x, y) {
+            (Some(px), Some(py)) => Some((px, py)),
+            _ => None,
+        };
+        self.popup_private = self.active_tab().is_some_and(|t| t.private);
+        self.popup_drag = None;
+        if let Ok(mut ctx) = self.filter_ctx.write() {
+            ctx.tab_urls.insert(POPUP_ID.into(), url);
+        }
+        self.sync_extensions(&popup, self.popup_private);
+        self.popup_wv = Some(popup);
+        self.layout_webviews();
+        if let Some(popup) = &self.popup_wv {
+            let _ = popup.focus();
+        }
+    }
+
+    fn close_popup(&mut self) {
+        if self.popup_wv.is_none() && self.popup_stack.is_empty() {
+            return;
+        }
+        self.popup_wv = None;
+        self.popup_drag = None;
+        if let Some(prev) = self.popup_stack.pop() {
+            self.popup_width = prev.width;
+            self.popup_height = prev.height;
+            self.popup_pos = prev.pos;
+            self.popup_wv = Some(prev.webview);
+        } else {
+            self.popup_pos = None;
+            if let Ok(mut ctx) = self.filter_ctx.write() {
+                ctx.tab_urls.remove(POPUP_ID);
+            }
+        }
+        self.layout_webviews();
+        if let Some(popup) = &self.popup_wv {
+            let _ = popup.focus();
+        } else if let Some(aid) = self.active_tab_id() {
+            if let Some(wv) = self.tab_wvs.get(&aid) {
+                let _ = wv.focus();
+            }
+        }
+    }
+
+    fn close_all_popups(&mut self) {
+        if self.popup_wv.is_none() && self.popup_stack.is_empty() {
+            return;
+        }
+        self.popup_wv = None;
+        self.popup_stack.clear();
+        self.popup_pos = None;
+        self.popup_drag = None;
+        if let Ok(mut ctx) = self.filter_ctx.write() {
+            ctx.tab_urls.remove(POPUP_ID);
+        }
+        self.layout_webviews();
+    }
+
+    fn open_extension_action_popup(&mut self, url: &str) {
+        self.close_all_popups();
+        let private = self.active_tab().is_some_and(|t| t.private);
+        let profile_name = if private {
+            PRIVATE_PROFILE.to_string()
+        } else {
+            let space_profile = self
+                .session
+                .spaces
+                .iter()
+                .find(|s| s.id == self.active_space_id())
+                .map(|s| s.profile_id.clone())
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| self.session.active_profile_id.clone());
+            self.profile_by_id(&space_profile).webview_profile_name()
+        };
+        let host = PopupHost {
+            window: self.main_window.hwnd(),
+            private,
+            profile_name: profile_name.clone(),
+            space_id: self.active_space_id(),
+            filter_ctx: self.filter_ctx.clone(),
+            proxy: self.proxy.clone(),
+        };
+        let (width, height) = clamp_popup_size(
+            None,
+            None,
+            DEFAULT_EXTENSION_WIDTH,
+            DEFAULT_EXTENSION_HEIGHT,
+        );
+        if build_popup(
+            &host,
+            self.env.clone(),
+            url,
+            Some(width),
+            Some(height),
+            None,
+            None,
+            true,
+        )
+        .is_some()
+        {
+            self.show_popup(url.to_string(), width, height, None, None);
+        } else {
+            self.show_toast("Could not open the extension popup");
+        }
     }
 
     fn close_peek(&mut self) {
@@ -1203,6 +1498,10 @@ impl App {
         self.overlay_backdrop_snap = None;
         self.push_overlay_state();
         self.layout_webviews();
+        if let Some(popup) = &self.popup_wv {
+            let _ = popup.focus();
+            return;
+        }
         if let Some(pwv) = &self.peek_wv {
             let _ = pwv.focus();
             return;
@@ -1218,33 +1517,10 @@ impl App {
 
     fn build_workspace_extras(&self) -> Value {
         let total_mem: f64 = self.session.tabs.iter().filter_map(|t| t.memory_mb).sum();
-        let safe_creds: Vec<Value> = self
-            .credentials
-            .iter()
-            .map(|c| json!({ "id": c.id, "host": c.host, "username": c.username }))
-            .collect();
-        let safe_cards: Vec<Value> = self
-            .cards
-            .iter()
-            .map(|c| {
-                json!({
-                    "id": c.id,
-                    "label": c.label,
-                    "holder": c.holder,
-                    "last4": c.last4,
-                    "exp_month": c.exp_month,
-                    "exp_year": c.exp_year,
-                    "network": c.network,
-                })
-            })
-            .collect();
         json!({
             "history": self.history,
             "archivedTabs": self.session.archived_tabs,
-            "credentials": safe_creds,
-            "contact": self.contact,
-            "cards": safe_cards,
-            "extensions": self.extensions,
+            "extensions": self.extensions.iter().filter(|e| !e.removed).collect::<Vec<_>>(),
             "profiles": self.session.profiles,
             "activeProfileId": self.active_profile_id(),
             "browserSources": self.browser_sources,
@@ -1256,6 +1532,29 @@ impl App {
     }
 
     fn push_chrome_state(&self) {
+        if !self.window_revealed {
+            self.emit_chrome_state();
+            return;
+        }
+        self.chrome_dirty.set(true);
+        if self.chrome_scheduled.replace(true) {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(32));
+            let _ = proxy.send_event(EngineEvent::FlushChrome);
+        });
+    }
+
+    fn flush_chrome_state(&self) {
+        self.chrome_scheduled.set(false);
+        if self.chrome_dirty.replace(false) {
+            self.emit_chrome_state();
+        }
+    }
+
+    fn emit_chrome_state(&self) {
         let internal = if self.active_tab().is_some_and(|t| t.is_internal()) {
             Some(self.build_workspace_extras())
         } else {
@@ -1273,6 +1572,7 @@ impl App {
             "tabGroups": self.session.tab_groups,
             "splits": self.session.splits,
             "bookmarks": self.bookmarks,
+            "bookmarkFolders": self.bookmark_folders,
             "downloads": self.downloads,
             "homeTiles": self.session.home_tiles,
             "findOpen": self.find_open,
@@ -1341,26 +1641,6 @@ impl App {
         }
 
         let total_mem: f64 = self.session.tabs.iter().filter_map(|t| t.memory_mb).sum();
-        let safe_creds: Vec<Value> = self
-            .credentials
-            .iter()
-            .map(|c| json!({ "id": c.id, "host": c.host, "username": c.username }))
-            .collect();
-        let safe_cards: Vec<Value> = self
-            .cards
-            .iter()
-            .map(|c| {
-                json!({
-                    "id": c.id,
-                    "label": c.label,
-                    "holder": c.holder,
-                    "last4": c.last4,
-                    "exp_month": c.exp_month,
-                    "exp_year": c.exp_year,
-                    "network": c.network,
-                })
-            })
-            .collect();
 
         let payload = json!({
             "mode": self.overlay_mode,
@@ -1379,14 +1659,12 @@ impl App {
             "hiddenRules": hidden_rules,
             "currentSiteCss": site_css,
             "bookmarks": self.bookmarks,
+            "bookmarkFolders": self.bookmark_folders,
             "history": self.history,
             "downloads": self.downloads,
             "archivedTabs": self.session.archived_tabs,
             "switcherTabs": switcher_tabs,
-            "credentials": safe_creds,
-            "contact": self.contact,
-            "cards": safe_cards,
-            "extensions": self.extensions,
+            "extensions": self.extensions.iter().filter(|e| !e.removed).collect::<Vec<_>>(),
             "browserSources": self.browser_sources,
             "lastImportSummary": self.last_import_summary,
             "arcReport": self.arc_report,
@@ -1459,6 +1737,14 @@ impl App {
             self.push_chrome_state();
             return;
         }
+        if vk == 0x7B && !ctrl && !shift && !alt {
+            // F12: developer tools for the current page, or Sift's UI without one.
+            match self.active_tab_id().and_then(|id| self.tab_wvs.get(&id)) {
+                Some(wv) => wv.open_devtools(),
+                None => self.chrome_wv.open_devtools(),
+            }
+            return;
+        }
         if vk == 0x74 && !alt {
             self.handle_shortcut("r", false, false);
             return;
@@ -1515,6 +1801,10 @@ impl App {
         }
         if self.overlay_mode.is_some() {
             self.close_overlay();
+            return;
+        }
+        if self.popup_wv.is_some() {
+            self.close_popup();
             return;
         }
         if self.peek_wv.is_some() {
@@ -1642,6 +1932,8 @@ impl App {
             ("w", false, false) => {
                 if self.overlay_mode.is_some() {
                     self.close_overlay();
+                } else if self.popup_wv.is_some() {
+                    self.close_popup();
                 } else if self.peek_wv.is_some() {
                     self.close_peek();
                 } else if let Some(aid) = self.active_tab_id() {
@@ -1680,7 +1972,7 @@ impl App {
             ("c", true, false) => {
                 if let Some(t) = self.active_tab() {
                     let clean = strip_click_ids(&t.url);
-                    copy_to_clipboard(&clean);
+                    copy_to_clipboard(HWND(self.main_window.hwnd() as _), &clean);
                     self.show_toast("Copied clean address");
                 }
             }
@@ -1840,20 +2132,100 @@ impl App {
             self.bookmarks.remove(pos);
             self.show_toast("Removed bookmark");
         } else {
-            self.bookmarks.insert(
-                0,
-                Bookmark {
-                    id: Uuid::new_v4().to_string(),
-                    title: tab.display_title(),
-                    url: tab.url,
-                    folder: "Bookmarks".into(),
-                    created_at: Utc::now(),
-                },
-            );
+            self.add_bookmark_entry(tab.display_title(), tab.url, DEFAULT_BOOKMARK_FOLDER);
+            self.reveal_bookmarks_bar();
             self.show_toast("Bookmarked");
         }
         self.push_chrome_state();
         self.save_all();
+    }
+
+    fn reveal_bookmarks_bar(&mut self) {
+        if !self.prefs.bookmarks_bar {
+            self.prefs.bookmarks_bar = true;
+            self.layout_webviews();
+        }
+    }
+
+    fn ensure_bookmark_folder(&mut self, name: &str) -> String {
+        let folder = normalize_bookmark_folder(name);
+        if !self.bookmark_folders.iter().any(|f| f == &folder) {
+            self.bookmark_folders.push(folder.clone());
+        }
+        folder
+    }
+
+    fn add_bookmark_entry(&mut self, title: String, url: String, folder: &str) {
+        let folder = self.ensure_bookmark_folder(folder);
+        let title = if title.trim().is_empty() {
+            url.clone()
+        } else {
+            title.trim().to_string()
+        };
+        if let Some(existing) = self.bookmarks.iter_mut().find(|b| b.url == url) {
+            existing.title = title;
+            existing.folder = folder;
+            return;
+        }
+        self.bookmarks.insert(
+            0,
+            Bookmark {
+                id: Uuid::new_v4().to_string(),
+                title,
+                url,
+                folder,
+                created_at: Utc::now(),
+            },
+        );
+    }
+
+    fn normalize_bookmark_url(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let with_scheme = if trimmed.contains("://") {
+            trimmed.to_string()
+        } else {
+            format!("https://{trimmed}")
+        };
+        url::Url::parse(&with_scheme)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| u.to_string())
+    }
+
+    fn handle_popup_ipc(&mut self, raw: &str) {
+        let Ok(msg) = serde_json::from_str::<Value>(raw) else { return };
+        match msg.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+            "siftPopupClose" => self.close_popup(),
+            "siftPopupDrag" => {
+                let phase = msg.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+                let x = msg.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let y = msg.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                match phase {
+                    "start" => {
+                        let card = self.card_logical_rect();
+                        let (px, py, _, _) = place_popup(
+                            card,
+                            (self.popup_width, self.popup_height),
+                            self.popup_pos,
+                        );
+                        self.popup_pos = Some((px, py));
+                        self.popup_drag = Some((x, y, px, py));
+                    }
+                    "move" => {
+                        if let Some((sx, sy, ox, oy)) = self.popup_drag {
+                            self.popup_pos = Some((ox + (x - sx), oy + (y - sy)));
+                            self.layout_webviews();
+                        }
+                    }
+                    "end" => self.popup_drag = None,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
     }
 
     fn switch_space(&mut self, space_id: &str) {
@@ -1870,6 +2242,7 @@ impl App {
                 .insert(space_id.to_string(), fid);
         }
         self.close_peek();
+        self.close_all_popups();
         self.layout_webviews();
         self.push_chrome_state();
         self.save_all();
@@ -1894,7 +2267,7 @@ impl App {
                 if !self.prefs.welcomed {
                     self.open_internal_tab("sift://welcome");
                 }
-                self.push_chrome_state();
+                self.emit_chrome_state();
                 self.layout_webviews();
                 let proxy_trim = self.proxy.clone();
                 std::thread::spawn(move || {
@@ -1906,18 +2279,9 @@ impl App {
                         fetch_rss_feed_async(f.id.clone(), feed.clone(), self.proxy.clone());
                     }
                 }
-                if self.verify_dir.is_some() {
-                    let is_shot = std::env::args().nth(1).is_some_and(|a| a.starts_with("--shot="));
-                    self.schedule_verify(if is_shot { 90 } else { 1 }, 600);
-                } else if self.record_dir.is_some() {
-                    self.schedule_verify(100, 400);
-                }
             }
             "firstPaintReady" => {
                 self.reveal_window_once();
-            }
-            "verifyReport" => {
-                self.verify_log.push(msg.clone());
             }
             "finishWelcome" => {
                 self.prefs.welcomed = true;
@@ -2034,9 +2398,39 @@ impl App {
                 let initial = String::new();
                 self.open_overlay(mode, &initial, false);
             }
+            "confirmStoreInstall" => self.start_store_install(),
+            "pageCtxReady" => {
+                let seq = msg.get("seq").and_then(|v| v.as_u64());
+                if seq.is_some() && seq == self.page_ctx_awaiting {
+                    self.page_ctx_awaiting = None;
+                    self.page_ctx_open = true;
+                    self.layout_webviews();
+                    let _ = self.chrome_wv.focus();
+                }
+            }
             "closePageCtx" => {
+                self.page_ctx_awaiting = None;
                 self.page_ctx_open = false;
                 self.layout_webviews();
+            }
+            "editCommand" => {
+                let cmd = msg.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+                match msg.get("tabId").and_then(|v| v.as_str()) {
+                    // A web page: bring it back from behind the menu first.
+                    Some(id) => {
+                        self.page_ctx_open = false;
+                        self.layout_webviews();
+                        if let Some(wv) = self.tab_wvs.get(id) {
+                            let _ = wv.focus();
+                            run_edit_command(wv, cmd);
+                        }
+                    }
+                    // A text box in Sift's own UI.
+                    None => {
+                        let _ = self.chrome_wv.focus();
+                        run_edit_command(&self.chrome_wv, cmd);
+                    }
+                }
             }
             "pageContextAction" => {
                 self.page_ctx_open = false;
@@ -2058,32 +2452,19 @@ impl App {
                         return;
                     }
                     "copyHref" if !href.is_empty() => {
-                        copy_to_clipboard(&strip_click_ids(href));
+                        copy_to_clipboard(HWND(self.main_window.hwnd() as _), &strip_click_ids(href));
                         self.show_toast("Copied link address");
                     }
                     "openMedia" if !media_src.is_empty() => {
                         self.open_new_tab(media_src, None, false, true);
                     }
                     "copyMedia" if !media_src.is_empty() => {
-                        copy_to_clipboard(media_src);
+                        copy_to_clipboard(HWND(self.main_window.hwnd() as _), media_src);
                         self.show_toast("Copied media address");
-                    }
-                    "copySel" if !selection.is_empty() => {
-                        copy_to_clipboard(selection);
-                        self.show_toast("Copied text");
                     }
                     "searchSel" if !selection.is_empty() => {
                         if let Some(dest) = resolve_input(selection, &self.prefs, false) {
                             self.open_new_tab(&dest, None, false, true);
-                        }
-                    }
-                    "pasteEditable" => {
-                        if let Some(aid) = self.active_tab_id() {
-                            if let Some(wv) = self.tab_wvs.get(&aid) {
-                                let _ = wv.evaluate_script(
-                                    "window.__siftPasteAtContext && window.__siftPasteAtContext();",
-                                );
-                            }
                         }
                     }
                     "bookmark" => self.bookmark_active_tab(),
@@ -2418,17 +2799,14 @@ impl App {
                 if let Some(id) = msg.get("tabId").and_then(|v| v.as_str()) {
                     if let Some(t) = self.session.tabs.iter().find(|t| t.id == id).cloned() {
                         if !t.is_blank() {
-                            self.bookmarks.insert(
-                                0,
-                                Bookmark {
-                                    id: Uuid::new_v4().to_string(),
-                                    title: t.display_title(),
-                                    url: t.url,
-                                    folder: "Bookmarks".into(),
-                                    created_at: Utc::now(),
-                                },
+                            self.add_bookmark_entry(
+                                t.display_title(),
+                                t.url,
+                                DEFAULT_BOOKMARK_FOLDER,
                             );
+                            self.reveal_bookmarks_bar();
                             self.show_toast("Bookmarked");
+                            self.push_chrome_state();
                             self.save_all();
                         }
                     }
@@ -2437,14 +2815,14 @@ impl App {
             "copyTabUrl" => {
                 if let Some(id) = msg.get("tabId").and_then(|v| v.as_str()) {
                     if let Some(t) = self.session.tabs.iter().find(|t| t.id == id) {
-                        copy_to_clipboard(&strip_click_ids(&t.url));
+                        copy_to_clipboard(HWND(self.main_window.hwnd() as _), &strip_click_ids(&t.url));
                         self.show_toast("Copied clean address");
                     }
                 }
             }
             "copyActiveUrl" => {
                 if let Some(t) = self.active_tab() {
-                    copy_to_clipboard(&strip_click_ids(&t.url));
+                    copy_to_clipboard(HWND(self.main_window.hwnd() as _), &strip_click_ids(&t.url));
                     self.show_toast("Copied clean address");
                     self.close_overlay();
                 }
@@ -2893,32 +3271,75 @@ impl App {
                 }
             }
             "closeFind" => self.close_find(),
-            "confirmSavePassword" => {
-                if let Some((host, user, pass)) = self.pending_credential.take() {
-                    self.credentials.retain(|c| !(c.host == host && c.username == user));
-                    self.credentials.push(Credential {
-                        id: Uuid::new_v4().to_string(),
-                        host,
-                        username: user,
-                        password: pass,
-                        updated_at: Utc::now(),
-                    });
-                    self.save_all();
-                    self.show_toast("Saved to Windows Password Vault");
-                }
-                let _ = self
-                    .chrome_wv
-                    .evaluate_script("window.__showPasswordOffer && window.__showPasswordOffer(null);");
-            }
-            "dismissSavePassword" => {
-                self.pending_credential = None;
-                let _ = self
-                    .chrome_wv
-                    .evaluate_script("window.__showPasswordOffer && window.__showPasswordOffer(null);");
-            }
             "bookmarkCurrent" => {
                 self.bookmark_active_tab();
                 self.push_overlay_state();
+            }
+            "addBookmark" => {
+                let title = msg.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let folder = msg
+                    .get("folder")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(DEFAULT_BOOKMARK_FOLDER);
+                let Some(url) = msg
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .and_then(Self::normalize_bookmark_url)
+                else {
+                    self.show_toast("Enter a valid website address");
+                    return;
+                };
+                self.add_bookmark_entry(title, url, folder);
+                self.reveal_bookmarks_bar();
+                self.close_overlay();
+                self.show_toast("Bookmark saved");
+                self.push_chrome_state();
+                self.save_all();
+            }
+            "createBookmarkFolder" => {
+                let name = normalize_bookmark_folder(
+                    msg.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                );
+                if name == DEFAULT_BOOKMARK_FOLDER
+                    && msg.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty()
+                {
+                    self.show_toast("Enter a folder name");
+                    return;
+                }
+                self.ensure_bookmark_folder(&name);
+                self.reveal_bookmarks_bar();
+                self.close_overlay();
+                self.show_toast(&format!("Folder “{name}” created"));
+                self.push_chrome_state();
+                self.save_all();
+            }
+            "moveBookmark" => {
+                if let (Some(id), Some(folder)) = (
+                    msg.get("id").and_then(|v| v.as_str()),
+                    msg.get("folder").and_then(|v| v.as_str()),
+                ) {
+                    let folder = self.ensure_bookmark_folder(folder);
+                    if let Some(bookmark) = self.bookmarks.iter_mut().find(|b| b.id == id) {
+                        bookmark.folder = folder;
+                        self.push_chrome_state();
+                        self.save_all();
+                    }
+                }
+            }
+            "removeBookmarkFolder" => {
+                if let Some(name) = msg.get("name").and_then(|v| v.as_str()) {
+                    let name = normalize_bookmark_folder(name);
+                    if name != DEFAULT_BOOKMARK_FOLDER {
+                        self.bookmark_folders.retain(|f| f != &name);
+                        for bookmark in &mut self.bookmarks {
+                            if normalize_bookmark_folder(&bookmark.folder) == name {
+                                bookmark.folder = DEFAULT_BOOKMARK_FOLDER.into();
+                            }
+                        }
+                        self.push_chrome_state();
+                        self.save_all();
+                    }
+                }
             }
             "removeBookmark" => {
                 if let Some(id) = msg.get("id").and_then(|v| v.as_str()) {
@@ -2962,6 +3383,8 @@ impl App {
                         }
                     }
                 }
+                reconcile_bookmark_folders(&mut self.bookmark_folders, &self.bookmarks);
+                self.reveal_bookmarks_bar();
                 self.show_toast(&format!("Imported {added} bookmarks"));
                 self.push_chrome_state();
                 self.save_all();
@@ -3035,37 +3458,6 @@ impl App {
                     self.save_all();
                 }
             }
-            "addCredential" => {
-                let host = msg.get("host").and_then(|v| v.as_str()).unwrap_or("");
-                let user = msg.get("username").and_then(|v| v.as_str()).unwrap_or("");
-                let pass = msg.get("password").and_then(|v| v.as_str()).unwrap_or("");
-                if !host.is_empty() && !user.is_empty() {
-                    self.credentials.push(Credential {
-                        id: Uuid::new_v4().to_string(),
-                        host: normalize_host(host),
-                        username: user.to_string(),
-                        password: pass.to_string(),
-                        updated_at: Utc::now(),
-                    });
-                    self.push_overlay_state();
-                    self.save_all();
-                }
-            }
-            "copyCredential" => {
-                if let Some(id) = msg.get("id").and_then(|v| v.as_str()) {
-                    if let Some(c) = self.credentials.iter().find(|c| c.id == id) {
-                        copy_to_clipboard(&c.password);
-                        self.show_toast("Copied password");
-                    }
-                }
-            }
-            "deleteCredential" => {
-                if let Some(id) = msg.get("id").and_then(|v| v.as_str()) {
-                    self.credentials.retain(|c| c.id != id);
-                    self.push_overlay_state();
-                    self.save_all();
-                }
-            }
             "openDefaultApps" => {
                 store::open_default_apps_settings();
             }
@@ -3120,6 +3512,7 @@ impl App {
                         bm_added += 1;
                     }
                 }
+                reconcile_bookmark_folders(&mut self.bookmark_folders, &self.bookmarks);
                 let mut ext_added = 0usize;
                 for dir in ext_dirs {
                     if let Ok(info) = inspect_unpacked_extension(&dir) {
@@ -3128,15 +3521,11 @@ impl App {
                             .and_then(|n| n.to_str())
                             .unwrap_or("")
                             .to_string();
-                        if !id.is_empty() && !self.extensions.iter().any(|e| e.id == id) {
-                            let native_id = self
-                                .active_tab_id()
-                                .and_then(|aid| self.tab_wvs.get(&aid))
-                                .and_then(|wv| add_browser_extension_to_webview(wv, &dir).ok())
-                                .unwrap_or_default();
+                        if !id.is_empty() && !self.extensions.iter().any(|e| e.id == id && !e.removed) {
+                            self.extensions.retain(|e| e.id != id);
                             self.extensions.push(ExtensionItem {
                                 id,
-                                native_id,
+                                native_id: String::new(),
                                 name: info.name,
                                 version: info.version,
                                 description: info.description,
@@ -3145,11 +3534,16 @@ impl App {
                                 enabled: true,
                                 allow_private: false,
                                 pinned: true,
+                                removed: false,
+                                sites: info.sites,
+                                popup_page: info.popup_page,
+                                options_page: info.options_page,
                             });
                             ext_added += 1;
                         }
                     }
                 }
+                self.sync_all_extensions();
                 self.last_import_summary = Some(format!(
                     "Imported {bm_added} bookmarks & {ext_added} extensions"
                 ));
@@ -3161,8 +3555,11 @@ impl App {
                 let input = msg.get("input").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
                 if !input.is_empty() {
                     self.show_toast("Downloading extension from Chrome Web Store...");
+                    self.store_install_tab = None;
+                    let engine = wry::webview_version().unwrap_or_else(|_| "131.0.6778.204".into());
                     install_extension_from_store_async(
                         input,
+                        engine,
                         store::data_dir().join("extensions"),
                         self.proxy.clone(),
                     );
@@ -3180,24 +3577,26 @@ impl App {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     match inspect_unpacked_extension(&dir) {
                         Ok(info) => {
-                            let native_id = self
-                                .active_tab_id()
-                                .and_then(|aid| self.tab_wvs.get(&aid))
-                                .and_then(|wv| add_browser_extension_to_webview(wv, &dir).ok())
-                                .unwrap_or_default();
                             let id = Uuid::new_v4().to_string();
+                            let dir_path = dir.to_string_lossy().into_owned();
+                            self.extensions.retain(|e| e.dir_path != dir_path);
                             self.extensions.push(ExtensionItem {
                                 id,
-                                native_id,
+                                native_id: String::new(),
                                 name: info.name.clone(),
                                 version: info.version,
                                 description: info.description,
-                                dir_path: dir.to_string_lossy().into_owned(),
+                                dir_path,
                                 store_url: None,
                                 enabled: true,
                                 allow_private: false,
                                 pinned: true,
+                                removed: false,
+                                sites: info.sites,
+                                popup_page: info.popup_page,
+                                options_page: info.options_page,
                             });
+                            self.sync_all_extensions();
                             self.push_overlay_state();
                             self.save_all();
                             self.show_toast(&format!("Loaded extension {}", info.name));
@@ -3209,20 +3608,10 @@ impl App {
             "toggleExtension" => {
                 let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 let en = msg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-                let native_id = self
-                    .extensions
-                    .iter()
-                    .find(|e| e.id == id)
-                    .map(|e| e.native_id.clone())
-                    .unwrap_or_default();
-                if !native_id.is_empty() {
-                    if let Some(wv) = self.active_tab_id().and_then(|aid| self.tab_wvs.get(&aid)) {
-                        let _ = manage_webview_extension(wv, &native_id, false, en);
-                    }
-                }
                 if let Some(e) = self.extensions.iter_mut().find(|e| e.id == id) {
                     e.enabled = en;
                 }
+                self.sync_all_extensions();
                 self.push_overlay_state();
                 self.save_all();
             }
@@ -3232,20 +3621,43 @@ impl App {
                 if let Some(e) = self.extensions.iter_mut().find(|e| e.id == id) {
                     e.allow_private = allow;
                 }
+                self.sync_all_extensions();
                 self.save_all();
             }
             "removeExtension" => {
                 let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                if let Some(pos) = self.extensions.iter().position(|e| e.id == id) {
-                    let ext = self.extensions.remove(pos);
-                    if !ext.native_id.is_empty() {
-                        if let Some(wv) = self.active_tab_id().and_then(|aid| self.tab_wvs.get(&aid)) {
-                            let _ = manage_webview_extension(wv, &ext.native_id, true, false);
-                        }
-                    }
+                if let Some(e) = self.extensions.iter_mut().find(|e| e.id == id) {
+                    e.removed = true;
+                    self.sync_all_extensions();
                     self.push_overlay_state();
                     self.save_all();
                     self.show_toast("Removed extension");
+                }
+            }
+            "openExtensionPage" => {
+                let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let kind = ExtensionPage::from_request(
+                    msg.get("page").and_then(|v| v.as_str()).unwrap_or("popup"),
+                );
+                let url = self
+                    .extensions
+                    .iter()
+                    .find(|e| e.id == id && e.enabled && !e.removed && !e.native_id.is_empty())
+                    .and_then(|e| {
+                        let page = match kind {
+                            ExtensionPage::Options => &e.options_page,
+                            ExtensionPage::ActionPopup => &e.popup_page,
+                        };
+                        page.as_ref().map(|p| format!("chrome-extension://{}/{p}", e.native_id))
+                    });
+                match (kind, url) {
+                    (ExtensionPage::Options, Some(url)) => {
+                        self.open_new_tab(&url, None, false, true);
+                    }
+                    (ExtensionPage::ActionPopup, Some(url)) => {
+                        self.open_extension_action_popup(&url);
+                    }
+                    (_, None) => self.show_toast("Open a web page first so the extension can load"),
                 }
             }
             "createProfile" => {
@@ -3309,87 +3721,6 @@ impl App {
                     self.save_all();
                 }
             }
-            "saveContactCard" => {
-                if let Some(cval) = msg.get("contact") {
-                    if let Ok(card) = serde_json::from_value::<ContactCard>(cval.clone()) {
-                        self.contact = card;
-                        self.push_overlay_state();
-                        self.save_all();
-                        self.show_toast("Saved contact Me card");
-                    }
-                }
-            }
-            "addPaymentCard" => {
-                let holder = msg.get("holder").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let num = msg.get("number").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let exp_m = msg.get("expMonth").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let exp_y = msg.get("expYear").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let digits: String = num.chars().filter(|c| c.is_ascii_digit()).collect();
-                if digits.len() >= 4 {
-                    let last4 = digits[digits.len().saturating_sub(4)..].to_string();
-                    let net = PaymentCard::detect_network(&digits).to_string();
-                    self.cards.push(PaymentCard {
-                        id: Uuid::new_v4().to_string(),
-                        label: net.clone(),
-                        holder: holder.to_string(),
-                        number: digits,
-                        last4,
-                        exp_month: exp_m.to_string(),
-                        exp_year: exp_y.to_string(),
-                        network: net,
-                    });
-                    self.push_overlay_state();
-                    self.save_all();
-                    self.show_toast("Saved card in DPAPI vault");
-                }
-            }
-            "deletePaymentCard" => {
-                if let Some(id) = msg.get("id").and_then(|v| v.as_str()) {
-                    self.cards.retain(|c| c.id != id);
-                    self.push_overlay_state();
-                    self.save_all();
-                }
-            }
-            "fillAccountItem" => {
-                let idx = msg.get("idx").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                if let Some(item) = self.active_autofill_items.get(idx).cloned() {
-                    let _ = self.chrome_wv.evaluate_script(
-                        "window.__showAccountCard && window.__showAccountCard(null);",
-                    );
-                    if let Some(aid) = self.active_tab_id() {
-                        if let Some(wv) = self.tab_wvs.get(&aid) {
-                            let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                            let ref_id = item.get("refId").and_then(|v| v.as_str()).unwrap_or("");
-                            match kind {
-                                "password" => {
-                                    if let Some(cred) = self.credentials.iter().find(|c| c.id == ref_id) {
-                                        let u = serde_json::to_string(&cred.username).unwrap_or_else(|_| "\"\"".into());
-                                        let p = serde_json::to_string(&cred.password).unwrap_or_else(|_| "\"\"".into());
-                                        let _ = wv.evaluate_script(&format!(
-                                            "window.__siftFillCredential && window.__siftFillCredential({u}, {p});"
-                                        ));
-                                    }
-                                }
-                                "contact" => {
-                                    let cjson = serde_json::to_string(&self.contact).unwrap_or_else(|_| "{}".into());
-                                    let _ = wv.evaluate_script(&format!(
-                                        "window.__siftFillContact && window.__siftFillContact({cjson});"
-                                    ));
-                                }
-                                "card" => {
-                                    if let Some(card) = self.cards.iter().find(|c| c.id == ref_id) {
-                                        let cjson = serde_json::to_string(card).unwrap_or_else(|_| "{}".into());
-                                        let _ = wv.evaluate_script(&format!(
-                                            "window.__siftFillCard && window.__siftFillCard({cjson});"
-                                        ));
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
             "restoreArchivedTab" => {
                 if let Some(id) = msg.get("id").and_then(|v| v.as_str()) {
                     if let Some(pos) = self.session.archived_tabs.iter().position(|t| t.id == id) {
@@ -3434,7 +3765,6 @@ impl App {
             "settings_tabs" => self.open_settings_section("tabs"),
             "settings_browsing" => self.open_settings_section("browsing"),
             "settings_spaces" => self.open_settings_section("spaces"),
-            "settings_passwords" => self.open_settings_section("passwords"),
             "settings_privacy" => self.open_settings_section("privacy"),
             "settings_extensions" => self.open_settings_section("extensions"),
             "settings_shortcuts" => self.open_settings_section("keyboard"),
@@ -3484,6 +3814,10 @@ impl App {
     fn switch_profile(&mut self, profile_id: &str) {
         let old_pid = self.active_profile_id();
         store::save_json(&store::scoped_store_name("bookmarks", &old_pid), &self.bookmarks);
+        store::save_json(
+            &store::scoped_store_name("bookmark-folders", &old_pid),
+            &self.bookmark_folders,
+        );
         store::save_json(&store::scoped_store_name("history", &old_pid), &self.history);
 
         self.session.active_profile_id = profile_id.to_string();
@@ -3513,6 +3847,9 @@ impl App {
         }
 
         self.bookmarks = store::load_json(&store::scoped_store_name("bookmarks", profile_id));
+        self.bookmark_folders =
+            store::load_json(&store::scoped_store_name("bookmark-folders", profile_id));
+        reconcile_bookmark_folders(&mut self.bookmark_folders, &self.bookmarks);
         self.history = store::load_json(&store::scoped_store_name("history", profile_id));
         self.layout_webviews();
         self.push_chrome_state();
@@ -3588,6 +3925,15 @@ impl App {
                         let _ = pwv.set_theme(wt);
                         set_preferred_color_scheme(pwv, scheme_look);
                     }
+                    if let Some(popup) = &self.popup_wv {
+                        let _ = popup.set_theme(wt);
+                        let _ = popup.set_background_color(tab_bg);
+                        set_preferred_color_scheme(popup, scheme_look);
+                    }
+                    for popup in &self.popup_stack {
+                        let _ = popup.webview.set_theme(wt);
+                        set_preferred_color_scheme(&popup.webview, scheme_look);
+                    }
                 }
             }
             "glass" => {
@@ -3628,21 +3974,6 @@ impl App {
             "profiles_in_one_window" => {
                 if let Some(v) = b {
                     self.prefs.profiles_in_one_window = v;
-                }
-            }
-            "passkeys_enabled" => {
-                if let Some(v) = b {
-                    self.prefs.passkeys_enabled = v;
-                }
-            }
-            "fills_contacts" => {
-                if let Some(v) = b {
-                    self.prefs.fills_contacts = v;
-                }
-            }
-            "fills_cards" => {
-                if let Some(v) = b {
-                    self.prefs.fills_cards = v;
                 }
             }
             "accent_color" => {
@@ -3766,6 +4097,11 @@ impl App {
             "hides_reload" => {
                 if let Some(v) = b {
                     self.prefs.hides_reload = v;
+                }
+            }
+            "hides_bookmarks_door" => {
+                if let Some(v) = b {
+                    self.prefs.hides_bookmarks_door = v;
                 }
             }
             "home_theme" => {
@@ -3909,21 +4245,6 @@ impl App {
                     self.prefs.pin_links_new_tab = v;
                 }
             }
-            "saves_passwords" => {
-                if let Some(v) = b {
-                    self.prefs.saves_passwords = v;
-                }
-            }
-            "fills_passwords" => {
-                if let Some(v) = b {
-                    self.prefs.fills_passwords = v;
-                }
-            }
-            "unlock_before_fill" => {
-                if let Some(v) = b {
-                    self.prefs.unlock_before_fill = v;
-                }
-            }
             "swipe_back_closes_tab" => {
                 if let Some(v) = b {
                     self.prefs.swipe_back_closes_tab = v;
@@ -4004,17 +4325,14 @@ impl App {
         self.save_all();
     }
 
-    fn handle_page_message(&mut self, raw: &str) {
+    fn handle_page_message(&mut self, tab_id: &str, raw: &str) {
         let Ok(mut msg) = serde_json::from_str::<Value>(raw) else { return };
         let kind = msg.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let tab_id = msg.get("tabId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let tab_id = tab_id.to_string();
+        if let Some(obj) = msg.as_object_mut() {
+            obj.insert("tabId".into(), json!(tab_id));
+        }
         match kind.as_str() {
-            "shortcut" => {
-                let k = msg.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                let sh = msg.get("shift").and_then(|v| v.as_bool()).unwrap_or(false);
-                let al = msg.get("alt").and_then(|v| v.as_bool()).unwrap_or(false);
-                self.handle_shortcut(k, sh, al);
-            }
             "escapePressed" => self.handle_escape(),
             "hoverLink" => {
                 let url = msg.get("url").and_then(|v| v.as_str()).unwrap_or("");
@@ -4030,6 +4348,7 @@ impl App {
                     }
                 }
             }
+            "installFromStore" => self.confirm_store_install(&tab_id),
             "peekLink" => {
                 if let Some(u) = msg.get("url").and_then(|v| v.as_str()) {
                     self.open_peek(u);
@@ -4062,6 +4381,7 @@ impl App {
                     obj.insert("canBack".into(), json!(can_back));
                     obj.insert("canForward".into(), json!(can_fwd));
                     obj.insert("readerMode".into(), json!(reader));
+                    obj.insert("tabId".into(), json!(&tab_id));
                 }
                 self.pending_page_ctx = Some(msg);
 
@@ -4073,123 +4393,6 @@ impl App {
                             self.proxy.clone(),
                             PreviewPurpose::OverlayBackdrop(seq),
                         );
-                    }
-                }
-            }
-            "credentialCapture" => {
-                if !self.prefs.saves_passwords {
-                    return;
-                }
-                let host = msg
-                    .get("host")
-                    .and_then(|v| v.as_str())
-                    .map(normalize_host)
-                    .unwrap_or_default();
-                let user = msg.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let pass = msg.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                if !host.is_empty() && !pass.is_empty() {
-                    let exists = self
-                        .credentials
-                        .iter()
-                        .any(|c| c.host == host && c.username == user && c.password == pass);
-                    if !exists {
-                        self.pending_credential = Some((host.clone(), user, pass));
-                        let lit = serde_json::to_string(&host).unwrap_or_else(|_| "\"\"".into());
-                        let _ = self.chrome_wv.evaluate_script(&format!(
-                            "window.__showPasswordOffer && window.__showPasswordOffer({lit});"
-                        ));
-                    }
-                }
-            }
-            "inputAnchor" => {
-                let kind = msg.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                let host = msg
-                    .get("host")
-                    .and_then(|v| v.as_str())
-                    .map(normalize_host)
-                    .unwrap_or_default();
-                let mut items: Vec<Value> = Vec::new();
-                if matches!(kind, "password" | "username" | "email") && self.prefs.fills_passwords {
-                    for cred in self.credentials.iter().filter(|c| c.host == host || host.is_empty()) {
-                        items.push(json!({
-                            "kind": "password",
-                            "refId": cred.id,
-                            "title": cred.username,
-                            "subtitle": format!("Saved password · {}", cred.host),
-                        }));
-                    }
-                }
-                if matches!(kind, "name" | "email" | "phone" | "street" | "city" | "zip" | "state" | "country")
-                    && self.prefs.fills_contacts
-                    && !self.contact.is_empty()
-                {
-                    let sub = if !self.contact.email.is_empty() {
-                        self.contact.email.clone()
-                    } else {
-                        self.contact.phone.clone()
-                    };
-                    items.push(json!({
-                        "kind": "contact",
-                        "refId": "me",
-                        "title": if self.contact.name.is_empty() { "Fill Contact Details".into() } else { self.contact.name.clone() },
-                        "subtitle": sub,
-                    }));
-                }
-                if kind.starts_with("card") && self.prefs.fills_cards {
-                    for card in &self.cards {
-                        items.push(json!({
-                            "kind": "card",
-                            "refId": card.id,
-                            "title": format!("{} •••• {}", card.network, card.last4),
-                            "subtitle": format!("{} · {}/{}", card.holder, card.exp_month, card.exp_year),
-                        }));
-                    }
-                }
-                self.active_autofill_items = items.clone();
-                let items_json = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
-                if let Some(wv) = self.tab_wvs.get(&tab_id) {
-                    let _ = wv.evaluate_script(&format!(
-                        "window.__siftShowAccountCard && window.__siftShowAccountCard({items_json});"
-                    ));
-                }
-            }
-            "inputAnchorClear" => {
-                self.active_autofill_items.clear();
-                if let Some(wv) = self.tab_wvs.get(&tab_id) {
-                    let _ = wv.evaluate_script(
-                        "window.__siftShowAccountCard && window.__siftShowAccountCard(null);",
-                    );
-                }
-            }
-            "fillAccountItem" => {
-                let kind = msg.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                let ref_id = msg.get("refId").and_then(|v| v.as_str()).unwrap_or("");
-                if let Some(wv) = self.tab_wvs.get(&tab_id) {
-                    match kind {
-                        "password" => {
-                            if let Some(cred) = self.credentials.iter().find(|c| c.id == ref_id) {
-                                let u = serde_json::to_string(&cred.username).unwrap_or_else(|_| "\"\"".into());
-                                let p = serde_json::to_string(&cred.password).unwrap_or_else(|_| "\"\"".into());
-                                let _ = wv.evaluate_script(&format!(
-                                    "window.__siftFillCredential && window.__siftFillCredential({u}, {p});"
-                                ));
-                            }
-                        }
-                        "contact" => {
-                            let cjson = serde_json::to_string(&self.contact).unwrap_or_else(|_| "{}".into());
-                            let _ = wv.evaluate_script(&format!(
-                                "window.__siftFillContact && window.__siftFillContact({cjson});"
-                            ));
-                        }
-                        "card" => {
-                            if let Some(card) = self.cards.iter().find(|c| c.id == ref_id) {
-                                let cjson = serde_json::to_string(card).unwrap_or_else(|_| "{}".into());
-                                let _ = wv.evaluate_script(&format!(
-                                    "window.__siftFillCard && window.__siftFillCard({cjson});"
-                                ));
-                            }
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -4355,726 +4558,205 @@ impl App {
         }
         self.trim_ram_if_idle(false);
     }
-    fn schedule_verify(&self, stage: u8, delay_ms: u64) {
-        let proxy = self.proxy.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(delay_ms));
-            let _ = proxy.send_event(EngineEvent::VerifyStep(stage));
-        });
-    }
+}
 
-    fn run_verify_step(&mut self, stage: u8) {
-        if stage >= 100 {
-            self.run_record_step(stage);
-            return;
-        }
-        let Some(dir) = self.verify_dir.clone() else { return };
-        let cap = |wv: &WebView, name: &str| {
-            let p = dir.join(name).to_string_lossy().to_string();
-            capture_preview_async(wv, self.proxy.clone(), PreviewPurpose::VerifyFile(p));
-        };
-        match stage {
-            1 => {
-                // Page 1 of 4-page Welcome rendered INSIDE browser workspace (NO popup modal!) + Traffic Lights + Zero Emojis
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    (function(){
-                      const tl = document.querySelectorAll('#side-win-slot .tl');
-                      const reds = getComputedStyle(tl[0] || document.body).backgroundColor;
-                      const yellows = getComputedStyle(tl[1] || document.body).backgroundColor;
-                      const greens = getComputedStyle(tl[2] || document.body).backgroundColor;
-                      const wc = document.querySelector('#internal-page .welcome-card');
-                      const r = wc ? wc.getBoundingClientRect() : {width:0,height:0};
-                      const bd = document.getElementById('overlay-backdrop');
-                      const hasMotion = typeof window.Motion === 'object' && typeof window.Motion.animate === 'function';
-                      const txt = document.body.innerText || '';
-                      let emojiCount = 0;
-                      for (const ch of txt) {
-                        const cp = ch.codePointAt(0);
-                        if (cp >= 0x2600) emojiCount++;
-                      }
-                      const rectOf = (id) => { const e = document.getElementById(id); if (!e) return null; const q = e.getBoundingClientRect(); return {x:Math.round(q.x),y:Math.round(q.y),w:Math.round(q.width),h:Math.round(q.height)}; };
-                      const elAt = (x,y) => { const e = document.elementFromPoint(x,y); return e ? (e.tagName + '#' + e.id + '.' + e.className) : 'null'; };
-                      window.chrome.webview.postMessage(JSON.stringify({
-                        action:'verifyReport', stage:'welcome_p1',
-                        tlCount: tl.length, tlColors:[reds, yellows, greens],
-                        welcomeInTab: !!wc,
-                        popupModalShown: !!(bd && bd.classList.contains('shown')),
-                        hasMotionLib: hasMotion,
-                        welcomeRect: {w: Math.round(r.width), h: Math.round(r.height)},
-                        domEmojiCount: emojiCount,
-                        appCls: document.getElementById('app').className,
-                        rects: { ts: rectOf('top-strip'), sb: rectOf('sidebar'), sw: rectOf('stage-wrap'), cs: rectOf('card-shell') },
-                        hitTop: elAt(200, 20), hitMid: elAt(400, 200)
-                      }));
-                    })();
-                "#);
-                cap(&self.chrome_wv, "01_welcome_p1.png");
-                self.schedule_verify(2, 500);
-            }
-            2 => {
-                // Advance to Welcome Page 3 ("Two ways to hold it" + Wireframe cards + Set Up Like Arc)
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    welcomeStep = 2;
-                    if (STATE) renderInternalWorkspace('welcome', STATE);
-                "#);
-                self.schedule_verify(3, 450);
-            }
-            3 => {
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    (function(){
-                      const cards = document.querySelectorAll('#internal-page .wire-card').length;
-                      const wcSegs = Array.from(document.querySelectorAll('#internal-page .seg button')).filter(b => b.textContent === 'Mac' || b.textContent === 'Windows').length;
-                      window.chrome.webview.postMessage(JSON.stringify({
-                        action:'verifyReport', stage:'welcome_p3',
-                        wireCards: cards,
-                        windowControlChoices: wcSegs
-                      }));
-                    })();
-                "#);
-                cap(&self.chrome_wv, "02_welcome_p3.png");
-                self.schedule_verify(4, 450);
-            }
-            4 => {
-                // Finish Welcome -> Blank Home with Painting canvas + Glass + SmoothUI FaviconSearch + hover X
-                self.prefs.welcomed = true;
-                self.prefs.onboard_rev = crate::prefs::CURRENT_ONBOARD_REV;
-                self.prefs.glass = true;
-                self.prefs.home_theme = crate::prefs::HomeThemeKind::Painting;
-                self.prefs.home_tuning.painting_preset = "lilies".into();
-                let welcome_ids: Vec<String> = self
-                    .session
-                    .tabs
-                    .iter()
-                    .filter(|t| t.url.starts_with("sift://welcome"))
-                    .map(|t| t.id.clone())
-                    .collect();
-                for wid in welcome_ids {
-                    self.navigate_tab(&wid, "");
-                }
-                self.history.insert(
-                    0,
-                    HistoryEntry {
-                        title: "Example Search Query".into(),
-                        url: "https://www.google.com/search?q=sift+browser".into(),
-                        visited_at: Utc::now(),
-                        visits: 2,
-                    },
-                );
-                self.history.insert(
-                    1,
-                    HistoryEntry {
-                        title: "Gmail Sign In".into(),
-                        url: "https://accounts.google.com/signin".into(),
-                        visited_at: Utc::now(),
-                        visits: 1,
-                    },
-                );
-                apply_dwm_window_style(&self.main_window, self.effective_dark(), true);
-                set_chrome_transparent(&self.chrome_wv, true, self.effective_dark());
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(5, 550);
-            }
-            5 => {
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    (function(){
-                      const hi = document.getElementById('home-input');
-                      if (hi) { hi.focus(); hi.value = 'g'; }
-                      post({action:'querySuggestions', target:'home', query:'g'});
-                      setTimeout(function(){
-                        const hc = document.getElementById('home-canvas');
-                        const sugs = document.querySelectorAll('#home-suggestions .sug-del').length;
-                        const marks = document.querySelectorAll('#home-suggestions mark').length;
-                        window.chrome.webview.postMessage(JSON.stringify({
-                          action:'verifyReport', stage:'glass_home_history',
-                          homeShown: !!(hc && hc.classList.contains('shown')),
-                          glassActive: document.getElementById('app').classList.contains('glass-mode'),
-                          historyDeleteBtnCount: sugs,
-                          highlightedMarkCount: marks
-                        }));
-                      }, 180);
-                    })();
-                "#);
-                cap(&self.chrome_wv, "03_glass_home_history.png");
-                self.schedule_verify(6, 550);
-            }
-            6 => {
-                // Open VS Code-style Settings workspace tab -> Appearance, then test Item-Level Search ("accent")
-                self.open_settings_section("appearance");
-                self.schedule_verify(7, 500);
-            }
-            7 => {
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    (function(){
-                      const ip = document.getElementById('internal-page');
-                      const sc = ip ? ip.querySelector('.s-content') : null;
-                      if (sc) sc.scrollTop = 240;
-                      const beforeScroll = sc ? sc.scrollTop : 0;
-                      togglePref('roomy_tabs', !STATE.prefs.roomy_tabs);
-                      setTimeout(function(){
-                        const scAfter = document.querySelector('#internal-page .s-content');
-                        const afterScroll = scAfter ? scAfter.scrollTop : -1;
-                        togglePref('roomy_tabs', false);
-                        const rails = ip ? ip.querySelectorAll('.s-nav-row').length : 0;
-                        const txt = ip ? (ip.innerText || '') : '';
-                        let emojiCount = 0;
-                        for (const ch of txt) { if (ch.codePointAt(0) >= 0x2600) emojiCount++; }
-                        settingsQuery = 'accent';
-                        refreshSettingsView();
-                        const filteredRows = ip ? ip.querySelectorAll('.s-content .s-row').length : 0;
-                        window.chrome.webview.postMessage(JSON.stringify({
-                          action:'verifyReport', stage:'settings_workspace_search',
-                          internalShown: !!(ip && ip.classList.contains('shown')),
-                          sectionCount: rails,
-                          settingsEmojiCount: emojiCount,
-                          settingsScrollBefore: beforeScroll,
-                          settingsScrollAfter: afterScroll,
-                          filteredAccentRowCount: filteredRows,
-                          hasAiOrDevText: /\b(DevTools|WebView2|DPAPI|CRX3|ChatGPT|OpenRouter)\b/i.test(txt)
-                        }));
-                      }, 220);
-                    })();
-                "#);
-                cap(&self.chrome_wv, "04_settings_search.png");
-                self.schedule_verify(8, 650);
-            }
-            8 => {
-                // Clear Settings Search and inspect Spaces & Accounts (Gmail Sign-In + Create Account + Profiles)
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    settingsQuery = '';
-                    settingsPage = 'spaces';
-                    refreshSettingsView();
-                "#);
-                self.schedule_verify(9, 450);
-            }
-            9 => {
-                cap(&self.chrome_wv, "05_settings_spaces_accounts.png");
-                self.schedule_verify(10, 450);
-            }
-            10 => {
-                // Navigate to live login page + open inline Site Strip + test Floating Account Card + Clean Context Menu
-                self.site_strip_open = true;
-                self.credentials.push(Credential {
-                    id: "verify-cred".into(),
-                    host: "example.com".into(),
-                    username: "demo@sift.app".into(),
-                    password: "secret".into(),
-                    updated_at: Utc::now(),
-                });
-                let html_page = "data:text/html;charset=utf-8,%3C!doctype%20html%3E%3Chtml%3E%3Cbody%20style='font-family:sans-serif;padding:48px;background:%23fafafa;color:%23222'%3E%3Ch1%3ESift%20Browser%20Verification%3C/h1%3E%3Cform%3E%3Cinput%20type='email'%20placeholder='Email'%20style='padding:8px;width:260px'%3E%3Cbr%3E%3Cbr%3E%3Cinput%20type='password'%20placeholder='Password'%20style='padding:8px;width:260px'%3E%3C/form%3E%3Carticle%3E%3Cp%3ESift%20runs%20quietly%20on%20Windows%20with%20minimal%20memory%20and%20Search%20calmness.%3C/p%3E%3C/article%3E%3C/body%3E%3C/html%3E";
-                if let Some(aid) = self.active_tab_id() {
-                    self.navigate_tab(&aid, html_page);
-                }
-                self.schedule_verify(11, 1000);
-            }
-            11 => {
-                // Verify inline site strip visible + focus email input
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    (function(){
-                      const st = document.getElementById('site-strip');
-                      window.chrome.webview.postMessage(JSON.stringify({
-                        action:'verifyReport', stage:'inline_site_strip',
-                        siteStripShown: !!(st && st.classList.contains('shown'))
-                      }));
-                    })();
-                "#);
-                if let Some(aid) = self.active_tab_id() {
-                    if let Some(wv) = self.tab_wvs.get(&aid) {
-                        let _ = wv.evaluate_script(r#"
-                            var inp = document.querySelector('input[type="email"]');
-                            if (inp) { inp.focus(); }
-                        "#);
-                    }
-                }
-                self.schedule_verify(12, 450);
-            }
-            12 => {
-                if let Some(aid) = self.active_tab_id() {
-                    if let Some(wv) = self.tab_wvs.get(&aid) {
-                        cap(wv, "06_account_autofill.png");
-                    }
-                }
-                self.schedule_verify(13, 350);
-            }
-            13 => {
-                if let Some(aid) = self.active_tab_id() {
-                    if let Some(wv) = self.tab_wvs.get(&aid) {
-                        let _ = wv.evaluate_script(r#"
-                            window.__siftShowAccountCard && window.__siftShowAccountCard(null);
-                            document.body.dispatchEvent(new MouseEvent('contextmenu', {
-                                bubbles: true, cancelable: true, clientX: 280, clientY: 180
-                            }));
-                        "#);
-                    }
-                }
-                self.schedule_verify(14, 650);
-            }
-            14 => {
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    (function(){
-                      const m = document.getElementById('ctx-menu');
-                      window.chrome.webview.postMessage(JSON.stringify({
-                        action:'verifyReport', stage:'page_ctx',
-                        ctxShown: m.classList.contains('shown'),
-                        itemCount: m.querySelectorAll('.ctx-item').length,
-                        hasInspect: (m.innerText || '').includes('Inspect Element'),
-                        hasSnap: document.getElementById('card-snap').style.display === 'block'
-                      }));
-                    })();
-                "#);
-                cap(&self.chrome_wv, "07_page_ctx.png");
-                self.schedule_verify(15, 500);
-            }
-            15 => {
-                // Fold sidebar cleanly to icons rail (Search 1/6 screenshot: vertical stack of traffic lights + icons!)
-                self.handle_escape();
-                self.site_strip_open = false;
-                self.prefs.fold_to_icons = true;
-                if !self.prefs.sidebar_folded {
-                    self.toggle_sidebar_animated();
-                }
-                self.schedule_verify(16, 450);
-            }
-            16 => {
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    (function(){
-                      const sb = document.getElementById('sidebar');
-                      const sbRect = sb ? sb.getBoundingClientRect() : null;
-                      const visibleSections = Array.from(document.querySelectorAll('#sidebar .section-bar')).filter(el => getComputedStyle(el).display !== 'none').length;
-                      const tabRows = Array.from(document.querySelectorAll('#sidebar .tab-row'));
-                      const clippedTabs = sbRect ? tabRows.filter(el => {
-                        const r = el.getBoundingClientRect();
-                        return r.width > 0 && (r.left < sbRect.left - 1 || r.right > sbRect.right + 1);
-                      }).length : -1;
-                      window.chrome.webview.postMessage(JSON.stringify({
-                        action:'verifyReport', stage:'folded_icons_rail',
-                        iconsOnlyActive: !!(sb && sb.classList.contains('icons-only')),
-                        visibleSectionBars: visibleSections,
-                        clippedTabRows: clippedTabs
-                      }));
-                    })();
-                "#);
-                cap(&self.chrome_wv, "08_folded_sidebar.png");
-                self.schedule_verify(17, 450);
-            }
-            17 => {
-                // Verify duplicate blank New Tabs, Middle-click tab close, and Windows button mode
-                let start_tabs = self.session.tabs.len();
-                self.open_new_tab("", None, false, true);
-                let after_first_blank = self.session.tabs.len();
-                self.open_new_tab("", None, false, true);
-                let after_dup_blank = self.session.tabs.len();
-                self.prefs.tabs_layout = TabsLayout::Top;
-                self.prefs.window_controls = WindowControlsStyle::Windows;
-                self.prefs.sidebar_folded = false;
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.verify_log.push(json!({
-                    "stage": "new_tab_duplication",
-                    "startTabs": start_tabs,
-                    "afterFirstBlank": after_first_blank,
-                    "afterSecondBlank": after_dup_blank,
-                }));
-                self.schedule_verify(18, 450);
-            }
-            18 => {
-                let _ = self.chrome_wv.evaluate_script(r#"
-                    (function(){
-                      const wcBtns = document.querySelectorAll('#top-win-right .wc-btn').length;
-                      const beforeMid = STATE ? STATE.tabs.length : 0;
-                      const tabs = document.querySelectorAll('#top-tabs-row .top-tab[data-tab-id]');
-                      const target = tabs[tabs.length - 1];
-                      if (target) {
-                        target.dispatchEvent(new MouseEvent('auxclick', { button: 1, bubbles: true, cancelable: true }));
-                      }
-                      setTimeout(function(){
-                        const afterMid = STATE ? STATE.tabs.length : 0;
-                        window.chrome.webview.postMessage(JSON.stringify({
-                          action:'verifyReport', stage:'win_controls_and_middle_close',
-                          topWinBtnsRight: wcBtns,
-                          tabsBeforeMiddleClick: beforeMid,
-                          tabsAfterMiddleClick: afterMid
-                        }));
-                      }, 220);
-                    })();
-                "#);
-                cap(&self.chrome_wv, "09_top_windows_buttons.png");
-                self.schedule_verify(19, 600);
-            }
-            19 => {
-                let (tree_mb, tree_procs) = query_total_tree_memory_mb(Some(&self.chrome_wv));
-                let report = json!({
-                    "tabsCount": self.session.tabs.len(),
-                    "downloadsCount": self.downloads.len(),
-                    "profilesCount": self.session.profiles.len(),
-                    "treeMemoryMb": (tree_mb * 10.0).round() / 10.0,
-                    "treeProcessCount": tree_procs,
-                    "steps": self.verify_log,
-                });
-                let _ = std::fs::write(
-                    dir.join("verify_report.json"),
-                    serde_json::to_string_pretty(&report).unwrap_or_default(),
-                );
-                std::process::exit(0);
-            }
-            90 => {
-                self.prefs.welcomed = true;
-                self.prefs.onboard_rev = crate::prefs::CURRENT_ONBOARD_REV;
-                self.prefs.glass = true;
-                self.prefs.home_theme = crate::prefs::HomeThemeKind::Off;
-                self.prefs.tabs_layout = TabsLayout::Left;
-                self.prefs.window_controls = WindowControlsStyle::Mac;
-                if let Some(aid) = self.active_tab_id() {
-                    self.navigate_tab(&aid, "");
-                }
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(91, 450);
-            }
-            91 => {
-                let p = dir.join("screenshot.png").to_string_lossy().to_string();
-                capture_preview_async(&self.chrome_wv, self.proxy.clone(), PreviewPurpose::VerifyFile(p));
-                self.schedule_verify(92, 450);
-            }
-            92 => {
-                std::process::exit(0);
-            }
-            _ => {}
-        }
+/// Accepts a message only if it carries the key given to that tab's script.
+fn unwrap_page_message(body: &str, key: &str) -> Option<String> {
+    let mut envelope: Value = serde_json::from_str(body).ok()?;
+    if envelope.get("key")?.as_str()? != key {
+        return None;
+    }
+    Some(envelope.get_mut("msg")?.take().to_string())
+}
+
+/// What a tab's popup handler needs; it runs outside `App`.
+#[derive(Clone)]
+struct PopupHost {
+    window: isize,
+    private: bool,
+    profile_name: String,
+    space_id: String,
+    filter_ctx: Arc<RwLock<FilterContext>>,
+    proxy: tao::event_loop::EventLoopProxy<EngineEvent>,
+}
+
+impl HasWindowHandle for PopupHost {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        let hwnd = NonZeroIsize::new(self.window).ok_or(HandleError::Unavailable)?;
+        // SAFETY: the main window outlives every tab webview and its handlers.
+        Ok(unsafe { WindowHandle::borrow_raw(Win32WindowHandle::new(hwnd).into()) })
     }
 }
 
-impl App {
-    fn stage_visible_overlays(&self) -> Vec<(&WebView, u8, i32, i32)> {
-        let mut out = Vec::new();
-        let sf = self.main_window.scale_factor();
-        let (cx, cy, cw, _ch) = self.card_logical_rect();
-        if let Some(pwv) = &self.peek_wv {
-            if self.overlay_mode.is_none() && !self.page_ctx_open {
-                let pw = (cw * 0.82).max(240.0);
-                let px = ((cx + (cw - pw) * 0.5) * sf).round() as i32;
-                let py = ((cy + 14.0 + 36.0) * sf).round() as i32;
-                out.push((pwv, 2, px, py));
-                return out;
-            }
-        }
-        let chrome_covers = self.overlay_mode.is_some()
-            || self.page_ctx_open
-            || self.peek_wv.is_some()
-            || (self.morph_omni_open && self.morph_snap_ready);
-        if chrome_covers {
-            return out;
-        }
-        let Some(aid) = self.active_tab_id() else { return out };
-        let space_id = self.active_space_id();
-        let split = self.session.splits.iter().find(|s| {
-            s.space_id == space_id && (s.left_id == aid || s.right_id == aid)
-        }).cloned();
-        if let Some(sp) = split {
-            let ratio = self.pending_split_ratio.unwrap_or(sp.ratio).clamp(0.2, 0.8);
-            let left_w = (cw * ratio - 5.0).max(20.0);
-            let right_x = cx + left_w + 10.0;
-            if let Some(wv) = self.tab_wvs.get(&sp.left_id) {
-                out.push((wv, 0, (cx * sf).round() as i32, (cy * sf).round() as i32));
-            }
-            if let Some(wv) = self.tab_wvs.get(&sp.right_id) {
-                out.push((wv, 1, (right_x * sf).round() as i32, (cy * sf).round() as i32));
-            }
-        } else if let Some(wv) = self.tab_wvs.get(&aid) {
-            out.push((wv, 0, (cx * sf).round() as i32, (cy * sf).round() as i32));
-        }
-        out
-    }
+thread_local! {
+    /// A popup built by a handler, waiting for `App` to take ownership.
+    static PENDING_POPUP: RefCell<Option<WebView>> = const { RefCell::new(None) };
+}
 
-    fn capture_record_pair(&self, clip: String, idx: u32, t_ms: u64) {
-        capture_preview_async(
-            &self.chrome_wv,
-            self.proxy.clone(),
-            PreviewPurpose::RecordFrame { clip: clip.clone(), idx, t_ms },
+fn handle_new_window(
+    host: &PopupHost,
+    proxy_nw: &tao::event_loop::EventLoopProxy<EngineEvent>,
+    space_id: &str,
+    url: String,
+    features: wry::NewWindowFeatures,
+) -> NewWindowResponse {
+    if is_sign_in_popup(&url) {
+        // Sift builds the popup so it gets the same protection as
+        // a tab. If that fails it stays closed.
+        let size = features.size.map(|s| (s.width, s.height));
+        let pos = features.position.map(|p| (p.x, p.y));
+        let (width, height) = clamp_popup_size(
+            size.map(|s| s.0),
+            size.map(|s| s.1),
+            DEFAULT_SIGN_IN_WIDTH,
+            DEFAULT_SIGN_IN_HEIGHT,
         );
-        for (wv, slot, px, py) in self.stage_visible_overlays() {
-            capture_preview_async(
-                wv,
-                self.proxy.clone(),
-                PreviewPurpose::RecordOverlay { clip: clip.clone(), idx, slot, px, py },
-            );
-        }
+        return match build_popup(
+            host,
+            features.opener.environment,
+            &url,
+            Some(width),
+            Some(height),
+            pos.map(|p| p.0),
+            pos.map(|p| p.1),
+            false,
+        ) {
+            Some(webview) => {
+                let _ = host.proxy.send_event(EngineEvent::PopupOpened {
+                    url,
+                    width,
+                    height,
+                    x: pos.map(|p| p.0),
+                    y: pos.map(|p| p.1),
+                });
+                NewWindowResponse::Create { webview }
+            }
+            None => NewWindowResponse::Deny,
+        };
     }
-
-    fn start_record_clip(&mut self, clip: &str) {
-        if let Some(dir) = &self.record_dir {
-            let cdir = dir.join(clip);
-            let _ = std::fs::create_dir_all(&cdir);
-            self.record_clip = clip.to_string();
-            self.record_active = true;
-            self.record_start = std::time::Instant::now();
-            self.record_timestamps.clear();
-            self.capture_record_pair(self.record_clip.clone(), 1, 0);
-        }
-    }
-
-    fn finish_record_clip(&mut self) {
-        self.record_active = false;
-        let Some(dir) = &self.record_dir else { return };
-        if self.record_clip.is_empty() || self.record_timestamps.is_empty() {
-            return;
-        }
-        let mut sorted = self.record_timestamps.clone();
-        sorted.sort_by_key(|(idx, _)| *idx);
-        let cdir = dir.join(&self.record_clip);
-        let mut concat = String::new();
-        for w in sorted.windows(2) {
-            let (idx, t0) = w[0];
-            let (_, t1) = w[1];
-            let dur = ((t1.saturating_sub(t0)).max(16) as f64) / 1000.0;
-            concat.push_str(&format!("file 'f_{idx:05}.png'\nduration {dur:.4}\n"));
-        }
-        if let Some(&(last_idx, _)) = sorted.last() {
-            concat.push_str(&format!("file 'f_{last_idx:05}.png'\nduration 0.1500\n"));
-            concat.push_str(&format!("file 'f_{last_idx:05}.png'\n"));
-        }
-        let _ = std::fs::write(cdir.join("frames.txt"), concat);
-    }
-
-    fn run_record_step(&mut self, stage: u8) {
-        match stage {
-            // Clip 2: Command Bar (Ctrl+K) + slow typing + real favicons + navigate to clean page (2.5s holds)
-            100 => {
-                self.prefs.welcomed = true;
-                self.prefs.onboard_rev = crate::prefs::CURRENT_ONBOARD_REV;
-                self.prefs.glass = true;
-                self.prefs.tabs_layout = TabsLayout::Left;
-                self.prefs.window_controls = WindowControlsStyle::Mac;
-                self.prefs.home_theme = crate::prefs::HomeThemeKind::Painting;
-                self.prefs.home_tuning.painting_preset = "lilies".into();
-                self.history.insert(0, HistoryEntry { title: "GitHub — Build software better".into(), url: "https://github.com/explore".into(), visited_at: Utc::now(), visits: 5 });
-                self.history.insert(1, HistoryEntry { title: "GitHub Docs — Getting started".into(), url: "https://docs.github.com/".into(), visited_at: Utc::now(), visits: 3 });
-                self.history.insert(2, HistoryEntry { title: "Google Search".into(), url: "https://www.google.com/".into(), visited_at: Utc::now(), visits: 2 });
-                if let Some(aid) = self.active_tab_id() {
-                    self.navigate_tab(&aid, "");
-                }
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(101, 400);
-            }
-            101 => {
-                self.start_record_clip("02_command_bar");
-                self.schedule_verify(102, 2500);
-            }
-            102 => {
-                let _ = self.chrome_wv.evaluate_script("const hi=document.getElementById('home-input'); if(hi){hi.focus();hi.value='g';} post({action:'querySuggestions',target:'home',query:'g'});");
-                self.schedule_verify(103, 500);
-            }
-            103 => {
-                let _ = self.chrome_wv.evaluate_script("const hi=document.getElementById('home-input'); if(hi){hi.focus();hi.value='gi';} post({action:'querySuggestions',target:'home',query:'gi'});");
-                self.schedule_verify(104, 500);
-            }
-            104 => {
-                let _ = self.chrome_wv.evaluate_script("const hi=document.getElementById('home-input'); if(hi){hi.focus();hi.value='git';} post({action:'querySuggestions',target:'home',query:'git'});");
-                self.schedule_verify(105, 500);
-            }
-            105 => {
-                let _ = self.chrome_wv.evaluate_script("const hi=document.getElementById('home-input'); if(hi){hi.focus();hi.value='github';} post({action:'querySuggestions',target:'home',query:'github'});");
-                self.schedule_verify(106, 2800);
-            }
-            106 => {
-                if let Some(aid) = self.active_tab_id() {
-                    self.navigate_tab(&aid, "data:text/html;charset=utf-8,%3C!doctype%20html%3E%3Chtml%3E%3Cbody%20style='margin:0;font-family:Segoe%20UI,sans-serif;background:%23121316;color:%23f4f4f6;padding:64px%2080px'%3E%3Cdiv%20style='max-width:760px;margin:0%20auto'%3E%3Cdiv%20style='font-size:13px;color:%2360a5fa;font-weight:600;letter-spacing:.06em;text-transform:uppercase'%3EExplore%20Repositories%3C/div%3E%3Ch1%20style='font-size:40px;margin:10px%200%2016px'%3ESift%20Browser%20Demo%20Page%3C/h1%3E%3Cp%20style='font-size:17px;line-height:1.65;color:%23a1a1aa'%3EClean,%20fast%20navigation%20with%20zero%20clutter%20and%20native%20Windows%2011%20Mica%20chrome.%3C/p%3E%3C/div%3E%3C/body%3E%3C/html%3E");
-                }
-                self.schedule_verify(107, 2700);
-            }
-            107 => {
-                self.finish_record_clip();
-                // Clip 3: Morphing Layouts (Left -> Right -> Top -> Icons -> Windows buttons -> Mac buttons, 2.5s holds)
-                self.prefs.home_theme = crate::prefs::HomeThemeKind::Gradient;
-                self.prefs.home_tuning.gradient_a = "#E9B8A0".into();
-                self.prefs.home_tuning.gradient_b = "#8E86B8".into();
-                self.prefs.home_tuning.angle = 150.0;
-                self.prefs.tabs_layout = TabsLayout::Left;
-                self.prefs.window_controls = WindowControlsStyle::Mac;
-                if let Some(aid) = self.active_tab_id() {
-                    self.navigate_tab(&aid, "");
-                }
-                self.open_internal_tab("sift://bookmarks");
-                self.open_new_tab("", None, false, true);
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(108, 500);
-            }
-            108 => {
-                self.start_record_clip("03_morphing_layouts");
-                self.schedule_verify(109, 2500);
-            }
-            109 => {
-                self.prefs.tabs_layout = TabsLayout::Right;
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(110, 2600);
-            }
-            110 => {
-                self.prefs.tabs_layout = TabsLayout::Top;
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(111, 2600);
-            }
-            111 => {
-                self.prefs.tabs_layout = TabsLayout::Icons;
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(112, 2600);
-            }
-            112 => {
-                self.prefs.tabs_layout = TabsLayout::Left;
-                self.prefs.window_controls = WindowControlsStyle::Windows;
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(113, 2600);
-            }
-            113 => {
-                self.prefs.window_controls = WindowControlsStyle::Mac;
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(114, 2600);
-            }
-            114 => {
-                self.finish_record_clip();
-                // Clip 5: Pre-network Shield Adblock OFF -> ON reload
-                self.prefs.shielded = false;
-                if let Ok(mut ctx) = self.filter_ctx.write() {
-                    ctx.shield.enabled = false;
-                }
-                let ad_page = "data:text/html;charset=utf-8,%3C!doctype%20html%3E%3Chtml%3E%3Cbody%20style='margin:0;font-family:Segoe%20UI,sans-serif;background:%23fafafa;color:%2318181b;padding:42px%2064px'%3E%3Cdiv%20style='max-width:820px;margin:0%20auto'%3E%3Cdiv%20class='ad-banner'%20style='background:%23fee2e2;border:2px%20dashed%20%23ef4444;padding:18px;border-radius:10px;margin-bottom:22px;font-weight:700;color:%23b91c1c'%3ESPONSORED%20AD%20BANNER%20—%20CLICK%20HERE%20NOW%3C/div%3E%3Ch1%20style='font-size:34px;margin:0%200%2014px'%3EDaily%20Tech%20Chronicle%3C/h1%3E%3Cp%20style='font-size:16px;line-height:1.7;color:%233f3f46'%3EModern%20web%20apps%20should%20respect%20your%20attention%20and%20memory.%20Pre-network%20blocking%20stops%20trackers%20and%20ad%20slots%20before%20they%20ever%20render.%3C/p%3E%3Cdiv%20id='ad-sidebar'%20style='background:%23fef3c7;border:2px%20dashed%20%23d97706;padding:24px;border-radius:10px;margin-top:22px;font-weight:700;color:%2392400e'%3EPROMOTED%20TRACKING%20WIDGET%20(3rd-party%20ad%20slot)%3C/div%3E%3C/div%3E%3C/body%3E%3C/html%3E";
-                if let Some(aid) = self.active_tab_id() {
-                    self.navigate_tab(&aid, ad_page);
-                }
-                self.schedule_verify(115, 900);
-            }
-            115 => {
-                self.start_record_clip("05_shield_adblock");
-                self.schedule_verify(116, 3000);
-            }
-            116 => {
-                self.prefs.shielded = true;
-                if let Ok(mut ctx) = self.filter_ctx.write() {
-                    ctx.shield.enabled = true;
-                }
-                self.push_chrome_state();
-                let clean_page = "data:text/html;charset=utf-8,%3C!doctype%20html%3E%3Chtml%3E%3Cbody%20style='margin:0;font-family:Segoe%20UI,sans-serif;background:%23fafafa;color:%2318181b;padding:42px%2064px'%3E%3Cdiv%20style='max-width:820px;margin:0%20auto'%3E%3Cdiv%20style='display:inline-block;background:%23dcfce7;color:%23166534;padding:4px%2010px;border-radius:999px;font-size:12px;font-weight:600;margin-bottom:14px'%3EShield%20Active%20%E2%80%A2%20Ads%20Blocked%3C/div%3E%3Ch1%20style='font-size:34px;margin:0%200%2014px'%3EDaily%20Tech%20Chronicle%3C/h1%3E%3Cp%20style='font-size:16px;line-height:1.7;color:%233f3f46'%3EModern%20web%20apps%20should%20respect%20your%20attention%20and%20memory.%20Pre-network%20blocking%20stops%20trackers%20and%20ad%20slots%20before%20they%20ever%20render.%3C/p%3E%3C/div%3E%3C/body%3E%3C/html%3E";
-                if let Some(aid) = self.active_tab_id() {
-                    self.navigate_tab(&aid, clean_page);
-                }
-                self.schedule_verify(117, 3200);
-            }
-            117 => {
-                self.finish_record_clip();
-                // Clip 6: Focus Modes (Link Peek -> Split View + Divider -> Reader Mode -> Dusk)
-                let article = "data:text/html;charset=utf-8,%3C!doctype%20html%3E%3Chtml%3E%3Cbody%20style='margin:0;font-family:Georgia,serif;background:%23ffffff;color:%2318181b;padding:48px%2072px'%3E%3Carticle%20style='max-width:680px;margin:0%20auto'%3E%3Ch1%20style='font-size:36px;margin-bottom:16px'%3EDesigning%20Calm%20Software%3C/h1%3E%3Cp%20style='font-size:18px;line-height:1.8;color:%233f3f46'%3ECalm%20software%20respects%20visual%20space%20and%20system%20memory.%20Link%20Peek,%20Split%20View,%20Reader%20Mode,%20and%20Dusk%20keep%20your%20reading%20flow%20unbroken.%3C/p%3E%3C/article%3E%3C/body%3E%3C/html%3E";
-                if let Some(aid) = self.active_tab_id() {
-                    self.navigate_tab(&aid, article);
-                }
-                self.schedule_verify(118, 800);
-            }
-            118 => {
-                self.start_record_clip("06_focus_modes");
-                self.schedule_verify(119, 2500);
-            }
-            119 => {
-                // Link Peek
-                self.open_peek("data:text/html;charset=utf-8,%3C!doctype%20html%3E%3Chtml%3E%3Cbody%20style='margin:0;font-family:Segoe%20UI,sans-serif;background:%23f4f4f8;color:%2318181b;padding:36px%2048px'%3E%3Ch2%3ELink%20Peek%20Preview%3C/h2%3E%3Cp%20style='font-size:15px;line-height:1.6'%3EQuickly%20inspect%20any%20link%20over%20your%20current%20tab%20without%20losing%20place.%3C/p%3E%3C/body%3E%3C/html%3E");
-                self.schedule_verify(120, 2700);
-            }
-            120 => {
-                self.close_peek();
-                // Split View
-                let notes_id = self.open_new_tab("data:text/html;charset=utf-8,%3C!doctype%20html%3E%3Chtml%3E%3Cbody%20style='margin:0;font-family:Segoe%20UI,sans-serif;background:%23f8fafc;color:%2318181b;padding:36px'%3E%3Ch2%3ESplit%20View%20Notes%3C/h2%3E%3Cp%20style='line-height:1.6'%3ERead%20source%20material%20and%20take%20notes%20side%20by%20side%20with%20a%20live%20divider.%3C/p%3E%3C/body%3E%3C/html%3E", None, false, false);
-                self.toggle_split_with(&notes_id);
-                self.schedule_verify(121, 2500);
-            }
-            121 => {
-                // Drag Split Divider
-                self.pending_split_ratio = Some(0.62);
-                self.layout_webviews();
-                self.push_chrome_state();
-                self.schedule_verify(122, 2200);
-            }
-            122 => {
-                self.pending_split_ratio = None;
-                let aid = self.active_tab_id().unwrap_or_default();
-                self.session.splits.retain(|s| s.left_id != aid && s.right_id != aid);
-                self.layout_webviews();
-                self.push_chrome_state();
-                // Reader Mode (Ctrl+Shift+R)
-                self.handle_shortcut("r", true, false);
-                self.schedule_verify(123, 2700);
-            }
-            123 => {
-                self.handle_shortcut("r", true, false);
-                // Dusk Dark Mode (Ctrl+Shift+D)
-                self.handle_shortcut("d", true, false);
-                self.schedule_verify(124, 2800);
-            }
-            124 => {
-                self.finish_record_clip();
-                // Clip 7: 12-Section Inline Settings + Search
-                self.open_settings_section("appearance");
-                self.schedule_verify(125, 600);
-            }
-            125 => {
-                self.start_record_clip("07_settings_inline");
-                self.schedule_verify(126, 2600);
-            }
-            126 => {
-                let _ = self.chrome_wv.evaluate_script("const sc=document.querySelector('#internal-page .s-content'); if(sc) sc.scrollTo({top:280,behavior:'smooth'});");
-                self.schedule_verify(127, 2500);
-            }
-            127 => {
-                let _ = self.chrome_wv.evaluate_script("settingsQuery='accent'; refreshSettingsView();");
-                self.schedule_verify(128, 2500);
-            }
-            128 => {
-                self.prefs.accent_color = "blue".into();
-                self.push_chrome_state();
-                self.schedule_verify(129, 2500);
-            }
-            129 => {
-                self.finish_record_clip();
-                std::process::exit(0);
-            }
-            _ => {}
-        }
-    }
+    let _ = proxy_nw.send_event(EngineEvent::OpenLinkInTab {
+        url,
+        space_id: space_id.to_string(),
+        background: false,
+    });
+    NewWindowResponse::Deny
 }
 
-fn copy_to_clipboard(text: &str) {
-    let encoded = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
-    let _ = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!("Set-Clipboard -Value {encoded}"),
-        ])
-        .spawn();
+/// Creates the webview for a sign-in or extension popup. It keeps the opener's
+/// environment and profile, which `window.opener` needs, applies the Shield,
+/// and does not share Peek's webview ID.
+fn build_popup(
+    host: &PopupHost,
+    env: ICoreWebView2Environment,
+    url: &str,
+    width: Option<f64>,
+    height: Option<f64>,
+    x: Option<f64>,
+    y: Option<f64>,
+    load_url: bool,
+) -> Option<ICoreWebView2> {
+    let (pw, ph) = clamp_popup_size(
+        width,
+        height,
+        DEFAULT_SIGN_IN_WIDTH,
+        DEFAULT_SIGN_IN_HEIGHT,
+    );
+    let shield_css = {
+        let page_host = url::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_string()));
+        host.filter_ctx
+            .read()
+            .ok()
+            .map(|ctx| ctx.shield.cosmetic_css_for(page_host.as_deref()))
+            .unwrap_or_default()
+    };
+    let init_js = format!(
+        "{}\n{}",
+        popup_init_script(&shield_css),
+        scripts::SMOOTH_SCROLL_JS
+    );
+    let filter_nav = host.filter_ctx.clone();
+    let proxy_nav = host.proxy.clone();
+    let nested_host = host.clone();
+    let nested_proxy = host.proxy.clone();
+    let nested_space = host.space_id.clone();
+    let mut builder = WebViewBuilder::new()
+        .with_environment(env.clone())
+        .with_incognito(host.private)
+        .with_profile_name(&host.profile_name)
+        .with_bounds(App::make_rect(x.unwrap_or(0.0), y.unwrap_or(0.0), pw, ph))
+        .with_browser_extensions_enabled(true)
+        .with_devtools(true)
+        .with_default_context_menus(false)
+        .with_browser_accelerator_keys(false)
+        .with_initialization_script(&init_js)
+        .with_ipc_handler({
+            let proxy_ipc = host.proxy.clone();
+            move |req| {
+                let _ = proxy_ipc.send_event(EngineEvent::PopupIpc {
+                    raw: req.body().to_string(),
+                });
+            }
+        })
+        .with_navigation_handler(move |nav_url| {
+            if let Ok(mut ctx) = filter_nav.write() {
+                ctx.tab_urls.insert(POPUP_ID.into(), nav_url.clone());
+            }
+            let _ = proxy_nav.send_event(EngineEvent::PopupNavigated { url: nav_url });
+            true
+        })
+        .with_new_window_req_handler(move |nested_url, features| {
+            handle_new_window(&nested_host, &nested_proxy, &nested_space, nested_url, features)
+        });
+    // Sign-in popups are navigated by WebView2 after SetNewWindow. Extension
+    // action popups are opened by Sift, so they need the URL here.
+    if load_url {
+        builder = builder.with_url(url);
+    }
+    let popup = builder.build_as_child(host).ok()?;
+    attach_tab_com_hooks(
+        POPUP_ID.into(),
+        &popup,
+        &env,
+        host.filter_ctx.clone(),
+        host.proxy.clone(),
+    );
+    attach_popup_close_hook(&popup, host.proxy.clone());
+    let core = popup.webview();
+    PENDING_POPUP.with(|p| *p.borrow_mut() = Some(popup));
+    Some(core)
+}
+
+/// Writes text straight to the Windows clipboard. No shell is involved, so
+/// page-controlled text is never interpreted as a command.
+fn copy_to_clipboard(owner: HWND, text: &str) {
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return;
+        }
+        if EmptyClipboard().is_ok() {
+            if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
+                let dst = GlobalLock(mem) as *mut u16;
+                let mut owned_by_system = false;
+                if !dst.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                    let _ = GlobalUnlock(mem);
+                    owned_by_system =
+                        SetClipboardData(CF_UNICODETEXT, Some(HANDLE(mem.0))).is_ok();
+                }
+                if !owned_by_system {
+                    let _ = GlobalFree(Some(mem));
+                }
+            }
+        }
+        let _ = CloseClipboard();
+    }
 }
 
 pub fn run(initial_url: Option<String>) {
-    let verify_dir = initial_url
-        .as_deref()
-        .and_then(|s| s.strip_prefix("--self-verify="))
-        .map(PathBuf::from);
-    let shot_dir = initial_url
-        .as_deref()
-        .and_then(|s| s.strip_prefix("--shot="))
-        .map(PathBuf::from);
-    let record_dir = initial_url
-        .as_deref()
-        .and_then(|s| s.strip_prefix("--record-demo="))
-        .map(PathBuf::from);
-    let initial_url = if verify_dir.is_some() || shot_dir.is_some() || record_dir.is_some() {
-        None
-    } else {
-        initial_url
-    };
-
     let event_loop = EventLoopBuilder::<EngineEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
@@ -5123,14 +4805,21 @@ pub fn run(initial_url: Option<String>) {
         .unwrap_or_else(|| session.active_profile_id.clone());
 
     let bookmarks: Vec<Bookmark> = store::load_json(&store::scoped_store_name("bookmarks", &active_pid));
+    let mut bookmark_folders: Vec<String> =
+        store::load_json(&store::scoped_store_name("bookmark-folders", &active_pid));
+    reconcile_bookmark_folders(&mut bookmark_folders, &bookmarks);
     let history: Vec<HistoryEntry> = store::load_json(&store::scoped_store_name("history", &active_pid));
     let downloads: Vec<crate::state::DownloadItem> = store::load_json("downloads.json");
     let hidden: HashMap<String, Vec<Veil>> = store::load_json("hidden.json");
     let site_styles: HashMap<String, String> = store::load_json("styles.json");
-    let contact: ContactCard = store::load_json("me.json");
-    let extensions: Vec<ExtensionItem> = store::load_json("extensions.json");
-    let credentials: Vec<Credential> = store::load_vault("vault.bin");
-    let cards: Vec<PaymentCard> = store::load_vault("cards.bin");
+    let mut extensions: Vec<ExtensionItem> = store::load_json("extensions.json");
+    for e in extensions.iter_mut().filter(|e| !e.removed) {
+        if let Ok(info) = inspect_unpacked_extension(Path::new(&e.dir_path)) {
+            e.sites = info.sites;
+            e.popup_page = info.popup_page;
+            e.options_page = info.options_page;
+        }
+    }
     let browser_sources = Vec::new();
     let proxy_sources = proxy.clone();
     std::thread::spawn(move || {
@@ -5159,11 +4848,7 @@ pub fn run(initial_url: Option<String>) {
         .with_undecorated_shadow(true)
         .with_resizable(true)
         .with_visible(false);
-    wb = if record_dir.is_some() {
-        wb.with_inner_size(tao::dpi::PhysicalSize::new(1920, 1080))
-    } else {
-        wb.with_inner_size(LogicalSize::new(1240.0, 820.0))
-    };
+    wb = wb.with_inner_size(LogicalSize::new(1240.0, 820.0));
     let main_window = wb.build(&event_loop).expect("Failed to create main window");
     set_window_class_bg(&main_window, effective_dark);
     apply_dwm_window_style(&main_window, effective_dark, prefs.glass);
@@ -5181,8 +4866,11 @@ pub fn run(initial_url: Option<String>) {
     let chrome_wv = WebViewBuilder::new()
         .with_environment(env.clone())
         .with_transparent(prefs.glass)
+        .with_devtools(true)
         .with_default_context_menus(false)
         .with_browser_accelerator_keys(false)
+        // Its own profile: web extensions must never run inside Sift's own UI.
+        .with_profile_name(UI_PROFILE)
         .with_custom_protocol("sift".into(), move |_, req| {
             let p = img_p1.read().ok().and_then(|g| g.clone());
             ui::handle_custom_protocol(req, p.as_deref())
@@ -5250,16 +4938,21 @@ pub fn run(initial_url: Option<String>) {
         tab_wvs: HashMap::new(),
         peek_wv: None,
         peek_url: None,
+        popup_wv: None,
+        popup_stack: Vec::new(),
+        popup_width: DEFAULT_SIGN_IN_WIDTH,
+        popup_height: DEFAULT_SIGN_IN_HEIGHT,
+        popup_pos: None,
+        popup_private: false,
+        popup_drag: None,
         prefs,
         session,
         bookmarks,
+        bookmark_folders,
         history,
         downloads,
         hidden,
         site_styles,
-        credentials,
-        contact,
-        cards,
         extensions,
         closed_tabs: Vec::new(),
         recent_tab_ids: Vec::new(),
@@ -5273,8 +4966,9 @@ pub fn run(initial_url: Option<String>) {
         find_count: 0,
         page_ctx_open: false,
         pending_page_ctx: None,
-        pending_credential: None,
-        active_autofill_items: Vec::new(),
+        page_ctx_awaiting: None,
+        pending_store_install: None,
+        store_install_tab: None,
         browser_sources,
         last_import_summary: None,
         arc_undo_snapshot: None,
@@ -5299,13 +4993,10 @@ pub fn run(initial_url: Option<String>) {
         theme_image_shared,
         window_revealed: false,
         last_ram_trim_ts: 0,
-        verify_dir: verify_dir.or(shot_dir),
-        verify_log: Vec::new(),
-        record_dir,
-        record_clip: String::new(),
-        record_active: false,
-        record_start: std::time::Instant::now(),
-        record_timestamps: Vec::new(),
+        save_dirty: Cell::new(false),
+        save_scheduled: Cell::new(false),
+        chrome_dirty: Cell::new(false),
+        chrome_scheduled: Cell::new(false),
     };
 
     app.layout_webviews();
@@ -5317,7 +5008,7 @@ pub fn run(initial_url: Option<String>) {
                 if window_id == app.main_window.id() {
                     match event {
                         WindowEvent::CloseRequested => {
-                            app.save_all();
+                            app.flush_save();
                             *control_flow = ControlFlow::Exit;
                         }
                         WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
@@ -5333,7 +5024,19 @@ pub fn run(initial_url: Option<String>) {
                         app.handle_ui_action(val);
                     }
                 }
-                EngineEvent::PageMessage { raw } => app.handle_page_message(&raw),
+                EngineEvent::PageMessage { tab_id, raw } => app.handle_page_message(&tab_id, &raw),
+                EngineEvent::PopupOpened { url, width, height, x, y } => {
+                    app.show_popup(url, width, height, x, y)
+                }
+                EngineEvent::PopupIpc { raw } => app.handle_popup_ipc(&raw),
+                EngineEvent::PopupNavigated { url } => {
+                    if app.popup_wv.is_some() {
+                        if let Ok(mut ctx) = app.filter_ctx.write() {
+                            ctx.tab_urls.insert(POPUP_ID.into(), url);
+                        }
+                    }
+                }
+                EngineEvent::PopupClosed => app.close_popup(),
                 EngineEvent::Accelerator { vk, ctrl, shift, alt } => {
                     app.handle_vk_accelerator(vk, ctrl, shift, alt);
                 }
@@ -5356,14 +5059,12 @@ pub fn run(initial_url: Option<String>) {
                             }
                             Some(PendingPreview::PageContextMenu) => {
                                 if let Some(info) = app.pending_page_ctx.take() {
-                                    app.page_ctx_open = true;
+                                    app.page_ctx_awaiting = Some(seq);
                                     let snap_lit = serde_json::to_string(&data_url)
                                         .unwrap_or_else(|_| "\"\"".into());
                                     let _ = app.chrome_wv.evaluate_script(&format!(
-                                        "window.__showPageContextMenu && window.__showPageContextMenu({info}, {snap_lit});"
+                                        "window.__showPageContextMenu && window.__showPageContextMenu({info}, {snap_lit}, {seq});"
                                     ));
-                                    app.layout_webviews();
-                                    let _ = app.chrome_wv.focus();
                                 }
                             }
                             Some(PendingPreview::PeekBackdrop) => {
@@ -5426,35 +5127,6 @@ pub fn run(initial_url: Option<String>) {
                             app.show_toast("Captured PNG to Downloads");
                             app.push_chrome_state();
                             app.save_all();
-                        }
-                    }
-                    PreviewPurpose::VerifyFile(path) => {
-                        let _ = std::fs::write(path, &png_bytes);
-                    }
-                    PreviewPurpose::RecordFrame { clip, idx, t_ms } => {
-                        if let Some(dir) = &app.record_dir {
-                            let fpath = dir.join(&clip).join(format!("f_{idx:05}.png"));
-                            let _ = std::fs::write(fpath, &png_bytes);
-                            if app.record_active && app.record_clip == clip {
-                                app.record_timestamps.push((idx, t_ms));
-                                let next_ms = app.record_start.elapsed().as_millis() as u64;
-                                app.capture_record_pair(clip, idx + 1, next_ms);
-                            }
-                        }
-                    }
-                    PreviewPurpose::RecordOverlay { clip, idx, slot, px, py } => {
-                        if let Some(dir) = &app.record_dir {
-                            let cdir = dir.join(&clip);
-                            let ov_path = cdir.join(format!("ov_{idx:05}_{slot}.png"));
-                            let _ = std::fs::write(&ov_path, &png_bytes);
-                            if let Ok(mut f) = std::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(cdir.join("overlays.txt"))
-                            {
-                                use std::io::Write;
-                                let _ = writeln!(f, "{idx} {slot} {px} {py}");
-                            }
                         }
                     }
                 },
@@ -5659,6 +5331,16 @@ pub fn run(initial_url: Option<String>) {
                     app.main_window.set_focus();
                     app.open_morph_omni("", true);
                 }
+                EngineEvent::ExtensionLoaded { item_id, result } => match result {
+                    Ok(native_id) => {
+                        if let Some(e) = app.extensions.iter_mut().find(|e| e.id == item_id) {
+                            e.native_id = native_id;
+                            app.push_overlay_state();
+                            app.save_all();
+                        }
+                    }
+                    Err(e) => app.report_store_install(&format!("Extension failed to load: {e}")),
+                },
                 EngineEvent::ExtensionInstallDone {
                     ext_id,
                     name,
@@ -5669,19 +5351,13 @@ pub fn run(initial_url: Option<String>) {
                     error,
                 } => {
                     if let Some(err) = error {
-                        app.show_toast(&err);
+                        app.report_store_install(&err);
                     } else if !dir_path.is_empty() {
-                        let native_id = app
-                            .active_tab_id()
-                            .and_then(|aid| app.tab_wvs.get(&aid))
-                            .and_then(|wv| {
-                                add_browser_extension_to_webview(wv, Path::new(&dir_path)).ok()
-                            })
-                            .unwrap_or_default();
-                        app.extensions.retain(|e| e.id != ext_id);
+                        let info = inspect_unpacked_extension(Path::new(&dir_path)).ok();
+                            app.extensions.retain(|e| e.id != ext_id);
                         app.extensions.push(ExtensionItem {
                             id: ext_id,
-                            native_id,
+                            native_id: String::new(),
                             name: name.clone(),
                             version,
                             description,
@@ -5690,16 +5366,25 @@ pub fn run(initial_url: Option<String>) {
                             enabled: true,
                             allow_private: false,
                             pinned: true,
+                            removed: false,
+                            sites: info.as_ref().map(|i| i.sites.clone()).unwrap_or_default(),
+                            popup_page: info.as_ref().and_then(|i| i.popup_page.clone()),
+                            options_page: info.as_ref().and_then(|i| i.options_page.clone()),
                         });
                         app.push_overlay_state();
                         app.save_all();
-                        app.show_toast(&format!("Installed extension {name}"));
+                            app.sync_all_extensions();
+                            app.report_store_install(&format!("Installed extension {name}"));
                     }
                 }
                 EngineEvent::RevealStartup => app.reveal_window_once(),
-                EngineEvent::WakeTick => app.on_wake_tick(),
+                EngineEvent::WakeTick => {
+                    app.flush_save();
+                    app.on_wake_tick();
+                }
                 EngineEvent::AnimTick(anim_id) => app.step_animation(anim_id),
-                EngineEvent::VerifyStep(st) => app.run_verify_step(st),
+                EngineEvent::FlushSave => app.flush_save(),
+                EngineEvent::FlushChrome => app.flush_chrome_state(),
             },
             _ => {}
         }

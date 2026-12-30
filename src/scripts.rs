@@ -1,11 +1,34 @@
 /// Builds the complete document-start injection script for a web page tab.
 /// Combines Search's Shield cosmetic CSS, YouTube pre-roll & ad scrubber,
 /// Curtain element hider + selector picker, Dusk auto-darkener, custom site CSS,
-/// Reader mode + Markdown helper, Picture-in-Picture, Password Vault bridge,
+/// Reader mode + Markdown helper, Picture-in-Picture, 
 /// Find-in-Page helper, and custom Context Menu event extractor.
 #[allow(clippy::too_many_arguments)]
+/// "Add to Sift" button on Chrome Web Store extension pages. The timer only
+/// exists on that one host, because the store changes pages without reloading.
+const STORE_BUTTON_JS: &str = r#"
+  if (window === window.top && location.hostname === 'chromewebstore.google.com') {
+    var addBtn = document.createElement('button');
+    addBtn.id = 'sift-add-extension';
+    addBtn.textContent = 'Add to Sift';
+    addBtn.style.cssText = 'position:fixed;right:24px;bottom:24px;z-index:2147483647;padding:12px 20px;border:0;border-radius:24px;background:#1a73e8;color:#fff;font:600 14px system-ui;box-shadow:0 4px 16px rgba(0,0,0,.35);cursor:pointer';
+    addBtn.addEventListener('click', function(e) {
+      if (e.isTrusted) post({ type: 'installFromStore' });
+    });
+    var shownPath = '';
+    var syncAddBtn = function() {
+      // A different listing gets a fresh label, not the last one's result.
+      if (location.pathname !== shownPath) { shownPath = location.pathname; addBtn.textContent = 'Add to Sift'; }
+      var onItem = /^\/detail\/(?:[^\/]+\/)?[a-p]{32}\/?$/.test(location.pathname);
+      if (onItem && !addBtn.isConnected && document.body) document.body.appendChild(addBtn);
+      else if (!onItem && addBtn.isConnected) addBtn.remove();
+    };
+    setInterval(syncAddBtn, 500);
+  }
+"#;
+
 pub fn build_page_init_script(
-    tab_id: &str,
+    key: &str,
     shield_css: &str,
     youtube_adblock: bool,
     curtain_css: &str,
@@ -17,7 +40,7 @@ pub fn build_page_init_script(
     let shield_lit = serde_json::to_string(shield_css).unwrap_or_else(|_| "\"\"".into());
     let curtain_lit = serde_json::to_string(curtain_css).unwrap_or_else(|_| "\"\"".into());
     let site_lit = serde_json::to_string(site_css).unwrap_or_else(|_| "\"\"".into());
-    let tab_lit = serde_json::to_string(tab_id).unwrap_or_else(|_| "\"\"".into());
+    let key_lit = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into());
 
     let yt_block = if youtube_adblock { YOUTUBE_ADBLOCK_JS } else { "" };
     let dusk_block = if dusk_active { DUSK_JS } else { "" };
@@ -26,9 +49,14 @@ pub fn build_page_init_script(
         r#"(function() {{
   if (window.__siftInstalled) return;
   window.__siftInstalled = true;
-  const TAB_ID = {tab_lit};
+  const KEY = JSON.stringify({key_lit});
+  // Captured before any page script runs.
+  const stringify = JSON.stringify;
+  const send = window.chrome.webview.postMessage.bind(window.chrome.webview);
   const post = (obj) => {{
-    try {{ window.chrome.webview.postMessage(JSON.stringify(Object.assign({{ tabId: TAB_ID }}, obj))); }} catch (e) {{}}
+    // The key is joined as text, never stored on an object, so page code that
+    // patches JSON or Object cannot observe it.
+    try {{ send('{{"key":' + KEY + ',"msg":' + stringify(obj) + '}}'); }} catch (e) {{}}
   }};
 
   window.__officeSheet = function(id, css) {{
@@ -68,9 +96,11 @@ pub fn build_page_init_script(
   window.__siftShaping = {shaping_hide};
   {READER_JS}
   {PAGE_HELPERS_JS}
+  {SMOOTH_SCROLL_JS}
 
   // Dirty form input tracking so tab sleeping never drops unsaved typing
   document.addEventListener('input', function(e) {{
+    if (!e.isTrusted) return;
     var t = e.target;
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) {{
       post({{ type: 'dirtyInput', dirty: true }});
@@ -80,6 +110,7 @@ pub fn build_page_init_script(
   // Hover link preview URL status
   var lastHref = '';
   document.addEventListener('mouseover', function(e) {{
+    if (!e.isTrusted) return;
     var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
     var href = a ? a.href : '';
     if (href !== lastHref) {{
@@ -90,6 +121,7 @@ pub fn build_page_init_script(
 
   // Alt-click Split View & Shift-click Peek link modifiers
   document.addEventListener('click', function(e) {{
+    if (!e.isTrusted) return;
     var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
     if (!a || !a.href || a.href.startsWith('javascript:')) return;
     if (e.altKey && !e.ctrlKey && !e.shiftKey) {{
@@ -101,8 +133,11 @@ pub fn build_page_init_script(
     }}
   }}, true);
 
+  {STORE_BUTTON_JS}
+
   // Replace native Edge right-click menu with Sift's clean custom menu
   document.addEventListener('contextmenu', function(e) {{
+    if (!e.isTrusted) return;
     if (window.__officeVeil && window.__officeVeil.isLive()) return;
     e.preventDefault();
     var target = e.target;
@@ -126,77 +161,11 @@ pub fn build_page_init_script(
     }});
   }}, false);
 
-  // Password Vault capture & autofill prompt triggers
-  document.addEventListener('submit', function(e) {{
-    var form = e.target;
-    if (!form || !form.querySelector) return;
-    var pw = form.querySelector('input[type="password"]');
-    if (!pw || !pw.value) return;
-    var userEl = form.querySelector('input[type="email"],input[name*="user" i],input[name*="mail" i],input[name*="login" i],input[type="text"]');
-    post({{
-      type: 'credentialCapture',
-      host: location.hostname,
-      username: userEl ? (userEl.value || '') : '',
-      password: pw.value
-    }});
-  }}, true);
-
-  function classifyInput(el) {{
-    if (!el || el.tagName !== 'INPUT') return null;
-    var t = (el.type || 'text').toLowerCase();
-    if (/^(hidden|submit|button|reset|checkbox|radio|file|image|range|color)$/.test(t)) return null;
-    if (t === 'password') return 'password';
-    var ac = (el.autocomplete || '').toLowerCase();
-    var meta = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '') + ' ' + ac).toLowerCase();
-    if (/cc-number|cardnumber|card.?num/.test(meta)) return 'cardNumber';
-    if (/cc-name|cardholder|name.?on.?card/.test(meta)) return 'cardHolder';
-    if (/cc-exp|exp.?date|expir/.test(meta)) return 'cardExp';
-    if (/username|user.?id|login/.test(meta)) return 'username';
-    if (t === 'email' || /\bemail\b|e-mail/.test(meta)) return 'email';
-    if (t === 'tel' || /phone|mobile|tel/.test(meta)) return 'phone';
-    if (/postal|zip/.test(meta)) return 'zip';
-    if (/street|address-line1|addr/.test(meta)) return 'street';
-    if (/address-level2|\bcity\b/.test(meta)) return 'city';
-    if (/address-level1|\bstate\b|province/.test(meta)) return 'state';
-    if (/country/.test(meta)) return 'country';
-    if (/full.?name|your.?name|\bfname\b|\blname\b/.test(meta)) return 'name';
-    return null;
-  }}
-
-  var activeAnchorEl = null, blurTimer = null;
-  function sendAnchor(el) {{
-    var kind = classifyInput(el);
-    if (!kind) return;
-    var r = el.getBoundingClientRect();
-    if (r.width < 20 || r.height < 12) return;
-    activeAnchorEl = el;
-    post({{
-      type: 'inputAnchor',
-      kind: kind,
-      host: location.hostname,
-      rect: {{ left: Math.round(r.left), top: Math.round(r.top), right: Math.round(r.right), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) }}
-    }});
-  }}
-  document.addEventListener('focusin', function(e) {{
-    if (blurTimer) {{ clearTimeout(blurTimer); blurTimer = null; }}
-    var el = e.target;
-    if (classifyInput(el)) sendAnchor(el);
-    else {{ activeAnchorEl = null; post({{ type: 'inputAnchorClear' }}); }}
-  }}, true);
-  document.addEventListener('focusout', function() {{
-    if (blurTimer) clearTimeout(blurTimer);
-    blurTimer = setTimeout(function() {{
-      activeAnchorEl = null;
-      post({{ type: 'inputAnchorClear' }});
-    }}, 160);
-  }}, true);
-  window.addEventListener('scroll', function() {{
-    if (activeAnchorEl && document.activeElement === activeAnchorEl) sendAnchor(activeAnchorEl);
-  }}, true);
-
   // Keyboard fallback & Backspace navigation inside document
-  window.__siftPost = post;
+  // The only message page-visible code may trigger: a find-in-page count.
+  window.__siftFindDone = function(n) {{ post({{ type: 'findResult', count: Number(n) || 0 }}); }};
   document.addEventListener('keydown', function(e) {{
+    if (!e.isTrusted) return;
     if (e.key === 'Escape') {{
       if (window.__officeVeil && window.__officeVeil.isLive()) {{
         e.preventDefault(); e.stopPropagation();
@@ -216,7 +185,7 @@ pub fn build_page_init_script(
     }}
   }}, true);
 }})();"#,
-        tab_lit = tab_lit,
+        key_lit = key_lit,
         shield_lit = shield_lit,
         curtain_lit = curtain_lit,
         site_lit = site_lit,
@@ -228,6 +197,7 @@ pub fn build_page_init_script(
         CURTAIN_PICKER_JS = CURTAIN_PICKER_JS,
         READER_JS = READER_JS,
         PAGE_HELPERS_JS = PAGE_HELPERS_JS,
+        SMOOTH_SCROLL_JS = SMOOTH_SCROLL_JS,
     )
 }
 
@@ -471,7 +441,7 @@ const CURTAIN_PICKER_JS: &str = r#"
   }
   function swallow(e) { if (live) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); } }
   function onPress(e) {
-    if (!live) return;
+    if (!live || !e.isTrusted) return;
     swallow(e);
     var el = target || document.elementFromPoint(e.clientX, e.clientY);
     if (!el || el === frame || el === banner || el === document.documentElement || el === document.body) return;
@@ -725,7 +695,8 @@ window.__siftReaderToggle = function(dark) {
   wrap.insertBefore(h1, wrap.firstChild);
   document.body.appendChild(wrap);
   document.body.appendChild(pill);
-  window.scrollTo(0, 0);
+  if (window.__siftSmoothScrollTo) window.__siftSmoothScrollTo(0);
+  else window.scrollTo(0, 0);
   if (!isRawMd && mdLink && mdLink.href && !wrap.innerText.trim()) { bCopyMd.click(); }
   return true;
 };
@@ -783,27 +754,10 @@ window.__siftTogglePlayback = function() {
   return 'none';
 };
 
-window.__siftFillCredential = function(username, password) {
-  var pw = document.querySelector('input[type="password"]');
-  if (!pw) return false;
-  var scope = pw.form || document;
-  var userEl = scope.querySelector('input[type="email"],input[name*="user" i],input[name*="mail" i],input[name*="login" i],input[type="text"]');
-  var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-  if (userEl && username) {
-    setter.call(userEl, username);
-    userEl.dispatchEvent(new Event('input', { bubbles: true }));
-    userEl.dispatchEvent(new Event('change', { bubbles: true }));
-  }
-  setter.call(pw, password);
-  pw.dispatchEvent(new Event('input', { bubbles: true }));
-  pw.dispatchEvent(new Event('change', { bubbles: true }));
-  return true;
-};
-
 window.__siftFind = function(query, backwards) {
   if (!query) {
     try { window.getSelection().removeAllRanges(); } catch (e) {}
-    if (window.__siftPost) window.__siftPost({ type: 'findResult', count: 0 });
+    if (window.__siftFindDone) window.__siftFindDone(0);
     return { found: false, count: 0 };
   }
   var count = 0;
@@ -813,126 +767,155 @@ window.__siftFind = function(query, backwards) {
     count = m ? m.length : 0;
   } catch (e) {}
   var found = false;
+  var before = window.scrollY || document.documentElement.scrollTop || 0;
   try {
     found = window.find(query, false, !!backwards, true, false, false, false);
   } catch (e) {}
-  if (window.__siftPost) window.__siftPost({ type: 'findResult', count: count });
+  if (found) {
+    var dest = window.scrollY || document.documentElement.scrollTop || 0;
+    var sel = null;
+    try { sel = window.getSelection(); } catch (e) {}
+    var node = sel && sel.rangeCount ? sel.getRangeAt(0).startContainer : null;
+    var el = node ? (node.nodeType === 1 ? node : node.parentElement) : null;
+    window.scrollTo(0, before);
+    if (el && el.scrollIntoView) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+    } else if (window.__siftSmoothScrollTo) {
+      window.__siftSmoothScrollTo(dest);
+    } else {
+      window.scrollTo(0, dest);
+    }
+  }
+  if (window.__siftFindDone) window.__siftFindDone(count);
   return { found: found, count: count };
 };
 
-window.__siftShowAccountCard = function(items) {
-  var old = document.getElementById('__sift-acct-host');
-  if (!items || !items.length || !document.activeElement) {
-    if (old) old.remove();
-    return;
+"#;
+
+/// Animates page scrolls for wheel, keyboard, same-page anchors, and find jumps.
+/// Runs inside the tab webview only; it never posts chrome IPC or touches disk.
+pub const SMOOTH_SCROLL_JS: &str = r#"
+(function() {
+  if (window.__siftSmoothScroll) return;
+  window.__siftSmoothScroll = true;
+  var reduce = false;
+  try { reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) {}
+  if (reduce) return;
+
+  try {
+    var style = document.createElement('style');
+    style.id = 'sift-smooth-scroll';
+    style.textContent = 'html{scroll-behavior:smooth}';
+    (document.documentElement || document.head).appendChild(style);
+  } catch (e) {}
+
+  function isDoc(el) {
+    return !el || el === document.body || el === document.documentElement || el === document.scrollingElement;
   }
-  var rect = document.activeElement.getBoundingClientRect();
-  if (rect.width < 12) return;
-  if (old) old.remove();
-  var host = document.createElement('div');
-  host.id = '__sift-acct-host';
-  host.style.cssText = 'position:fixed;z-index:2147483647;left:' + Math.max(8, Math.round(rect.left)) + 'px;top:' + Math.round(rect.bottom + 6) + 'px;';
-  var root = host.attachShadow({ mode: 'closed' });
-  var style = document.createElement('style');
-  var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-  style.textContent = [
-    '.card{min-width:240px;max-width:340px;border-radius:10px;padding:5px;font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;box-shadow:0 12px 32px rgba(0,0,0,' + (dark ? '.55' : '.18') + ');background:' + (dark ? '#1c1c1e' : '#ffffff') + ';border:1px solid ' + (dark ? 'rgba(255,255,255,.14)' : 'rgba(0,0,0,.1)') + ';color:' + (dark ? '#ededed' : '#171717') + ';}',
-    '.row{width:100%;display:flex;align-items:center;gap:9px;padding:7px 9px;border:0;background:transparent;color:inherit;border-radius:7px;cursor:pointer;text-align:left;font-family:inherit;}',
-    '.row:hover{background:' + (dark ? 'rgba(255,255,255,.09)' : 'rgba(0,0,0,.05)') + ';}',
-    '.ico{width:22px;height:22px;border-radius:6px;background:' + (dark ? 'rgba(255,255,255,.08)' : 'rgba(0,0,0,.05)') + ';display:flex;align-items:center;justify-content:center;flex-shrink:0;}',
-    '.t{font-size:12.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
-    '.s{font-size:11px;color:' + (dark ? '#949498' : '#737373') + ';white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}'
-  ].join('');
-  var card = document.createElement('div');
-  card.className = 'card';
-  items.forEach(function(item, idx) {
-    var btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'row';
-    var svgPath = item.kind === 'card'
-      ? '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18"/>'
-      : item.kind === 'contact'
-        ? '<circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/>'
-        : '<circle cx="8" cy="15" r="4"/><path d="M11 12l8-8m-3 3 2 2"/>';
-    btn.innerHTML = '<span class="ico"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">' + svgPath + '</svg></span>'
-      + '<div style="flex:1;min-width:0"><div class="t"></div><div class="s"></div></div>';
-    btn.querySelector('.t').textContent = item.title || '';
-    btn.querySelector('.s').textContent = item.subtitle || '';
-    btn.addEventListener('mousedown', function(ev) {
-      ev.preventDefault();
-      if (window.__siftPost) window.__siftPost({ type: 'fillAccountItem', kind: item.kind, refId: item.refId, idx: idx });
-      host.remove();
-    });
-    card.appendChild(btn);
-  });
-  root.appendChild(style);
-  root.appendChild(card);
-  document.documentElement.appendChild(host);
-};
-
-window.__siftPasteAtContext = function() {
-  var el = document.activeElement || window.__siftLastContextEl;
-  if (el && el.focus) el.focus();
-  if (navigator.clipboard && navigator.clipboard.readText) {
-    navigator.clipboard.readText().then(function(txt) {
-      if (!txt || !el) return;
-      if (typeof el.value === 'string') {
-        var s = el.selectionStart || 0, end = el.selectionEnd || 0;
-        el.value = el.value.slice(0, s) + txt + el.value.slice(end);
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-      } else if (el.isContentEditable) {
-        document.execCommand('insertText', false, txt);
-      }
-    }).catch(function() {});
+  function scrollParent(node) {
+    var el = node && node.nodeType === 1 ? node : (node && node.parentElement);
+    while (el && !isDoc(el)) {
+      var st = window.getComputedStyle(el);
+      var oy = st.overflowY;
+      if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && el.scrollHeight > el.clientHeight + 1) return el;
+      el = el.parentElement;
+    }
+    return document.scrollingElement || document.documentElement;
   }
-};
+  function readY(el) {
+    return isDoc(el) ? (window.scrollY || document.documentElement.scrollTop || 0) : el.scrollTop;
+  }
+  function writeY(el, y) {
+    if (isDoc(el)) window.scrollTo(0, y);
+    else el.scrollTop = y;
+  }
+  function maxY(el) {
+    if (isDoc(el)) {
+      var doc = document.documentElement;
+      return Math.max(0, (doc.scrollHeight || 0) - window.innerHeight);
+    }
+    return Math.max(0, el.scrollHeight - el.clientHeight);
+  }
 
-window.__siftFillContact = function(c) {
-  if (!c) return false;
-  var scope = (document.activeElement && document.activeElement.form) || document;
-  var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-  var inputs = Array.prototype.slice.call(scope.querySelectorAll('input'));
-  var setVal = function(el, v) {
-    if (!el || !v || el.value) return;
-    setter.call(el, v);
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
+  var anim = 0;
+  var active = null;
+  var dest = 0;
+  function step() {
+    if (!active) { anim = 0; return; }
+    var cur = readY(active);
+    var next = cur + (dest - cur) * 0.28;
+    if (Math.abs(dest - next) < 0.6) {
+      writeY(active, dest);
+      anim = 0;
+      active = null;
+      return;
+    }
+    writeY(active, next);
+    anim = requestAnimationFrame(step);
+  }
+  function animateTo(el, y) {
+    active = el;
+    dest = Math.max(0, Math.min(maxY(el), y));
+    if (!anim) anim = requestAnimationFrame(step);
+  }
+  window.__siftSmoothScrollTo = function(y) {
+    animateTo(document.scrollingElement || document.documentElement, Number(y) || 0);
   };
-  inputs.forEach(function(el) {
-    var meta = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.autocomplete || '') + ' ' + (el.placeholder || '')).toLowerCase();
-    if (el.type === 'email' || /email|e-mail/.test(meta)) setVal(el, c.email);
-    else if (el.type === 'tel' || /phone|mobile|tel/.test(meta)) setVal(el, c.phone);
-    else if (/postal|zip/.test(meta)) setVal(el, c.zip);
-    else if (/street|address-line1|addr/.test(meta)) setVal(el, c.street);
-    else if (/city|address-level2/.test(meta)) setVal(el, c.city);
-    else if (/state|province|address-level1/.test(meta)) setVal(el, c.state);
-    else if (/country/.test(meta)) setVal(el, c.country);
-    else if (/name/.test(meta)) setVal(el, c.name);
-  });
-  return true;
-};
 
-window.__siftFillCard = function(card) {
-  if (!card) return false;
-  var scope = (document.activeElement && document.activeElement.form) || document;
-  var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-  var inputs = Array.prototype.slice.call(scope.querySelectorAll('input'));
-  var setVal = function(el, v) {
-    if (!el || !v) return;
-    setter.call(el, v);
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-  };
-  inputs.forEach(function(el) {
-    var meta = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.autocomplete || '') + ' ' + (el.placeholder || '')).toLowerCase();
-    if (/cc-number|cardnumber|card.?num/.test(meta)) setVal(el, card.number);
-    else if (/cc-name|cardholder|name.?on.?card/.test(meta)) setVal(el, card.holder);
-    else if (/cc-exp-month|exp.?month/.test(meta)) setVal(el, card.exp_month);
-    else if (/cc-exp-year|exp.?year/.test(meta)) setVal(el, card.exp_year);
-    else if (/cc-exp|exp.?date|expir/.test(meta)) setVal(el, (card.exp_month || '') + '/' + (card.exp_year || ''));
-  });
-  return true;
-};
+  function editable(el) {
+    if (!el) return false;
+    var tag = el.tagName || '';
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!el.isContentEditable;
+  }
+
+  window.addEventListener('wheel', function(e) {
+    if (e.defaultPrevented || e.ctrlKey || e.metaKey) return;
+    if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+    if (e.target && e.target.closest && e.target.closest('canvas, [role="application"]')) return;
+    var el = scrollParent(e.target);
+    var delta = e.deltaY;
+    if (e.deltaMode === 1) delta *= 16;
+    else if (e.deltaMode === 2) delta *= (isDoc(el) ? window.innerHeight : el.clientHeight);
+    if (!delta) return;
+    var atTop = readY(el) <= 0 && delta < 0;
+    var atBottom = readY(el) >= maxY(el) - 1 && delta > 0;
+    if (!isDoc(el) && (atTop || atBottom)) el = document.scrollingElement || document.documentElement;
+    e.preventDefault();
+    var base = (active === el) ? dest : readY(el);
+    animateTo(el, base + delta);
+  }, { passive: false });
+
+  document.addEventListener('keydown', function(e) {
+    if (!e.isTrusted || e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey) return;
+    if (editable(e.target)) return;
+    var el = document.scrollingElement || document.documentElement;
+    var page = Math.max(80, window.innerHeight * 0.9);
+    var y = (active === el) ? dest : readY(el);
+    if (e.key === 'ArrowDown') y += 48;
+    else if (e.key === 'ArrowUp') y -= 48;
+    else if (e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)) y += page;
+    else if (e.key === 'PageUp' || (e.key === ' ' && e.shiftKey)) y -= page;
+    else if (e.key === 'Home') y = 0;
+    else if (e.key === 'End') y = maxY(el);
+    else return;
+    e.preventDefault();
+    animateTo(el, y);
+  }, true);
+
+  document.addEventListener('click', function(e) {
+    if (!e.isTrusted || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a) return;
+    var href = a.getAttribute('href') || '';
+    if (href.charAt(0) !== '#' || href.length < 2) return;
+    var id = decodeURIComponent(href.slice(1));
+    var target = document.getElementById(id) || document.getElementsByName(id)[0];
+    if (!target) return;
+    e.preventDefault();
+    target.scrollIntoView({ behavior: 'smooth', block: 'start', inline: 'nearest' });
+    try { history.pushState(null, '', href); } catch (err) {}
+  }, true);
+})();
 "#;
 
 #[cfg(test)]
@@ -946,5 +929,14 @@ mod tests {
         assert!(js.contains("hasDarkOrVideoSurface"));
         assert!(js.contains("r.width >= 320 && r.height >= 180"));
         assert!(js.contains("office-dusk"));
+    }
+
+    #[test]
+    fn init_script_installs_smooth_scrolling() {
+        let js = build_page_init_script("tab1", "", false, "", "", false, false, false);
+        assert!(js.contains("__siftSmoothScroll"));
+        assert!(js.contains("__siftSmoothScrollTo"));
+        assert!(js.contains("scrollIntoView"));
+        assert!(SMOOTH_SCROLL_JS.contains("prefers-reduced-motion"));
     }
 }

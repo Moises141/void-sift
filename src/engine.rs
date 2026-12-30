@@ -18,7 +18,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_SCROLLBAR_STYLE_FLUENT_OVERLAY, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
 };
 use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, BrowserExtensionEnableCompletedHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler, WindowCloseRequestedEventHandler, BrowserExtensionEnableCompletedHandler,
     BrowserExtensionRemoveCompletedHandler, CapturePreviewCompletedHandler,
     ContainsFullScreenElementChangedEventHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2EnvironmentCompletedHandler, FaviconChangedEventHandler,
@@ -64,6 +64,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use wry::{MemoryUsageLevel, WebView, WebViewExtWindows};
 
+use crate::extensions::{plan, Action, Wanted};
 use crate::prefs::GpuMode;
 use crate::shield::Shield;
 
@@ -72,9 +73,6 @@ pub enum PreviewPurpose {
     OverlayBackdrop(u64),
     TabThumbnail(String),
     SaveCapture { title: String },
-    VerifyFile(String),
-    RecordFrame { clip: String, idx: u32, t_ms: u64 },
-    RecordOverlay { clip: String, idx: u32, slot: u8, px: i32, py: i32 },
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -94,13 +92,27 @@ pub enum EngineEvent {
     OpenLinkInTab { url: String, space_id: String, background: bool },
     DownloadStarted { id: String, url: String, filename: String, save_path: String },
     DownloadFinished { url: String, path: Option<String>, success: bool },
-    PageMessage { raw: String },
+    PageMessage { tab_id: String, raw: String },
+    PopupOpened {
+        url: String,
+        width: f64,
+        height: f64,
+        x: Option<f64>,
+        y: Option<f64>,
+    },
+    PopupNavigated { url: String },
+    PopupIpc { raw: String },
+    PopupClosed,
     ChromeIpc { raw: String },
     Accelerator { vk: u16, ctrl: bool, shift: bool, alt: bool },
     PreviewReady { purpose: PreviewPurpose, png_bytes: Vec<u8> },
     SuggestionsReady { seq: u64, items: Vec<String> },
     RssFeedReady { folder_id: String, items: Vec<RssEntry> },
     SourcesReady(Vec<crate::store::BrowserImportSource>),
+    ExtensionLoaded {
+        item_id: String,
+        result: Result<String, String>,
+    },
     ExtensionInstallDone {
         ext_id: String,
         name: String,
@@ -114,7 +126,8 @@ pub enum EngineEvent {
     RevealStartup,
     WakeTick,
     AnimTick(u64),
-    VerifyStep(u8),
+    FlushSave,
+    FlushChrome,
 }
 
 #[derive(Debug)]
@@ -390,6 +403,24 @@ pub fn attach_accelerator_hook(
                         alt,
                     });
                 }
+                Ok(())
+            })),
+            &mut token,
+        );
+    }
+}
+
+/// Reports a popup's `window.close()`, which sign-in pages use when finished.
+/// The app closes the popup slot, not Peek.
+pub fn attach_popup_close_hook(
+    webview: &WebView,
+    proxy: tao::event_loop::EventLoopProxy<EngineEvent>,
+) {
+    let mut token: i64 = 0;
+    unsafe {
+        let _ = webview.webview().add_WindowCloseRequested(
+            &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+                let _ = proxy.send_event(EngineEvent::PopupClosed);
                 Ok(())
             })),
             &mut token,
@@ -1087,7 +1118,9 @@ pub struct ExtensionManifestInfo {
     pub name: String,
     pub version: String,
     pub description: String,
-    pub content_scripts: Vec<(Vec<String>, Vec<String>, bool)>,
+    pub sites: Vec<String>,
+    pub popup_page: Option<String>,
+    pub options_page: Option<String>,
 }
 
 /// Reads an unpacked Chromium extension's `manifest.json` (and `_locales/en/messages.json` if used).
@@ -1130,42 +1163,48 @@ pub fn inspect_unpacked_extension(dir: &Path) -> Result<ExtensionManifestInfo, S
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let mut content_scripts = Vec::new();
-    if let Some(arr) = val.get("content_scripts").and_then(|v| v.as_array()) {
-        for item in arr {
-            let matches: Vec<String> = item
-                .get("matches")
-                .and_then(|v| v.as_array())
-                .map(|m| {
-                    m.iter()
-                        .filter_map(|x| x.as_str().map(ToString::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let js_files: Vec<String> = item
-                .get("js")
-                .and_then(|v| v.as_array())
-                .map(|m| {
-                    m.iter()
-                        .filter_map(|x| x.as_str().map(ToString::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let run_start = item
-                .get("run_at")
-                .and_then(|v| v.as_str())
-                .is_some_and(|r| r == "document_start");
-            if !matches.is_empty() && !js_files.is_empty() {
-                content_scripts.push((matches, js_files, run_start));
-            }
+    // Where the extension asks to run. WebView2 enforces this; Sift only shows it.
+    let strings = |v: Option<&serde_json::Value>| -> Vec<String> {
+        v.and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(ToString::to_string)).collect())
+            .unwrap_or_default()
+    };
+    let mut sites = strings(val.get("host_permissions"));
+    if let Some(scripts) = val.get("content_scripts").and_then(|v| v.as_array()) {
+        for script in scripts {
+            sites.extend(strings(script.get("matches")));
         }
     }
+    // Manifest V2 lists sites alongside API permissions.
+    sites.extend(
+        strings(val.get("permissions"))
+            .into_iter()
+            .filter(|p| p.contains("://") || p == "<all_urls>"),
+    );
+    sites.sort();
+    sites.dedup();
+
+    let page = |v: Option<&serde_json::Value>| {
+        v.and_then(|v| v.as_str())
+            .map(|p| p.trim_start_matches('/').to_string())
+            .filter(|p| !p.is_empty())
+    };
+    let popup_page = page(
+        val.pointer("/action/default_popup")
+            .or_else(|| val.pointer("/browser_action/default_popup")),
+    );
+    let options_page = page(
+        val.pointer("/options_ui/page")
+            .or_else(|| val.get("options_page")),
+    );
 
     Ok(ExtensionManifestInfo {
         name: resolve_msg(name_raw),
         version,
         description: resolve_msg(desc_raw),
-        content_scripts,
+        sites,
+        popup_page,
+        options_page,
     })
 }
 
@@ -1189,8 +1228,29 @@ pub fn parse_crx3_zip(bytes: &[u8]) -> Result<&[u8], String> {
 }
 
 /// Unpacks a CRX3 extension downloaded from the Chrome Web Store into `extensions_root/<id>`.
+/// Runs a Chromium editing command on whatever is focused in the webview, so
+/// cut, copy and paste behave like their keyboard shortcuts in every field.
+pub fn run_edit_command(webview: &WebView, command: &str) {
+    if !matches!(command, "cut" | "copy" | "paste" | "selectAll") {
+        return;
+    }
+    let params = serde_json::json!({ "type": "rawKeyDown", "commands": [command] });
+    let params = HSTRING::from(params.to_string());
+    let done = webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+        |_, _| Ok(()),
+    ));
+    unsafe {
+        let _ = webview.webview().CallDevToolsProtocolMethod(
+            windows_core::w!("Input.dispatchKeyEvent"),
+            &params,
+            &done,
+        );
+    }
+}
+
 pub fn install_extension_from_store_async(
     input: String,
+    engine_version: String,
     extensions_root: std::path::PathBuf,
     proxy: tao::event_loop::EventLoopProxy<EngineEvent>,
 ) {
@@ -1208,7 +1268,7 @@ pub fn install_extension_from_store_async(
             return;
         };
         let crx_url = format!(
-            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0.6778.204&acceptformat=crx3&x=id%3D{ext_id}%26installsource%3Dondemand%26uc"
+            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion={engine_version}&acceptformat=crx3&x=id%3D{ext_id}%26installsource%3Dondemand%26uc"
         );
         let bytes = match fetch_http_bytes(&crx_url, 64 * 1024 * 1024) {
             Ok(b) => b,
@@ -1225,6 +1285,22 @@ pub fn install_extension_from_store_async(
                 return;
             }
         };
+        crate::store::log_line(&format!(
+            "Extension {ext_id}: engine {engine_version}, downloaded {} bytes",
+            bytes.len()
+        ));
+        if bytes.is_empty() {
+            let _ = proxy.send_event(EngineEvent::ExtensionInstallDone {
+                ext_id,
+                name: String::new(),
+                version: String::new(),
+                description: String::new(),
+                dir_path: String::new(),
+                store_url: Some(input),
+                error: Some("The Web Store sent an empty download".into()),
+            });
+            return;
+        }
         let zip_slice = match parse_crx3_zip(&bytes) {
             Ok(z) => z,
             Err(e) => {
@@ -1313,105 +1389,97 @@ pub fn install_extension_from_store_async(
     });
 }
 
-/// Registers an unpacked extension folder with WebView2's native `ICoreWebView2Profile7::AddBrowserExtension`.
-pub fn add_browser_extension_to_webview(webview: &WebView, dir: &Path) -> Result<String, String> {
-    unsafe {
-        let wv13 = webview
-            .webview()
-            .cast::<ICoreWebView2_13>()
-            .map_err(|e| format!("ICoreWebView2_13 unavailable: {e}"))?;
-        let profile = wv13
-            .Profile()
-            .map_err(|e| format!("WebView2 Profile unavailable: {e}"))?;
-        let profile7 = profile
-            .cast::<ICoreWebView2Profile7>()
-            .map_err(|e| format!("ICoreWebView2Profile7 unavailable: {e}"))?;
-        let path_hs = HSTRING::from(dir.to_string_lossy().as_ref());
-        let (tx, rx) = mpsc::channel();
-        let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(
-            move |err, ext| {
-                let res = (|| -> Result<String, String> {
-                    err.map_err(|e| format!("{e}"))?;
-                    if let Some(ext) = ext {
-                        let mut id_pwstr = PWSTR::null();
-                        ext.Id(&mut id_pwstr).map_err(|e| format!("{e}"))?;
-                        Ok(take_pwstr(id_pwstr))
-                    } else {
-                        Ok(String::new())
-                    }
-                })();
-                let _ = tx.send(res);
-                Ok(())
-            },
-        ));
-        profile7
-            .AddBrowserExtension(&path_hs, &handler)
-            .map_err(|e| format!("AddBrowserExtension failed: {e}"))?;
-        webview2_com::wait_with_pump(rx)
-            .map_err(|e| format!("wait_with_pump failed: {e}"))?
-    }
-}
-
-/// Toggles or removes a loaded WebView2 browser extension by native ID.
-pub fn manage_webview_extension(
+/// Brings the profile behind `webview` in line with Settings. Nothing blocks:
+/// WebView2 reports back through callbacks, so the UI thread keeps running.
+pub fn sync_profile_extensions(
     webview: &WebView,
-    native_id: &str,
-    remove: bool,
-    enable: bool,
-) -> Result<(), String> {
-    if native_id.is_empty() {
+    wanted: Vec<Wanted>,
+    private: bool,
+    proxy: tao::event_loop::EventLoopProxy<EngineEvent>,
+) -> windows_core::Result<()> {
+    if wanted.is_empty() {
         return Ok(());
     }
-    let target = native_id.to_string();
     unsafe {
-        let wv13 = webview
+        let profile = webview
             .webview()
-            .cast::<ICoreWebView2_13>()
-            .map_err(|e| format!("{e}"))?;
-        let profile = wv13.Profile().map_err(|e| format!("{e}"))?;
-        let profile7 = profile
-            .cast::<ICoreWebView2Profile7>()
-            .map_err(|e| format!("{e}"))?;
-        let (tx, rx) = mpsc::channel();
-        let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(
-            move |err, list| {
-                if err.is_ok() {
-                    if let Some(list) = list {
-                        let mut count = 0u32;
-                        let _ = list.Count(&mut count);
-                        for i in 0..count {
-                            if let Ok(ext) = list.GetValueAtIndex(i) {
-                                let mut id_pwstr = PWSTR::null();
-                                if ext.Id(&mut id_pwstr).is_ok() {
-                                    let id = take_pwstr(id_pwstr);
-                                    if id == target {
-                                        if remove {
-                                            let h = BrowserExtensionRemoveCompletedHandler::create(
-                                                Box::new(|_| Ok(())),
-                                            );
-                                            let _ = ext.Remove(&h);
-                                        } else {
-                                            let h = BrowserExtensionEnableCompletedHandler::create(
-                                                Box::new(|_| Ok(())),
-                                            );
-                                            let _ = ext.Enable(enable, &h);
-                                        }
-                                    }
-                                }
+            .cast::<ICoreWebView2_13>()?
+            .Profile()?
+            .cast::<ICoreWebView2Profile7>()?;
+        let target = profile.clone();
+        profile.GetBrowserExtensions(&ProfileGetBrowserExtensionsCompletedHandler::create(
+            Box::new(move |err, list| {
+                err?;
+                let Some(list) = list else { return Ok(()) };
+                let mut found = Vec::new();
+                let mut count = 0u32;
+                list.Count(&mut count)?;
+                for i in 0..count {
+                    let ext = list.GetValueAtIndex(i)?;
+                    let mut id = PWSTR::null();
+                    ext.Id(&mut id)?;
+                    let mut on = BOOL(0);
+                    ext.IsEnabled(&mut on)?;
+                    found.push((take_pwstr(id), on.as_bool(), ext));
+                }
+                let installed: Vec<(String, bool)> =
+                    found.iter().map(|(id, on, _)| (id.clone(), *on)).collect();
+                let handle = |native_id: &str| {
+                    found.iter().find(|(id, ..)| id == native_id).map(|(.., e)| e)
+                };
+
+                for action in plan(&wanted, &installed, private) {
+                    match action {
+                        Action::Add { item_id, dir_path } => {
+                            add_extension(&target, item_id, &dir_path, proxy.clone())?;
+                        }
+                        Action::SetEnabled { native_id, enabled } => {
+                            if let Some(ext) = handle(&native_id) {
+                                ext.Enable(
+                                    enabled,
+                                    &BrowserExtensionEnableCompletedHandler::create(Box::new(
+                                        |_| Ok(()),
+                                    )),
+                                )?;
+                            }
+                        }
+                        Action::Remove { native_id } => {
+                            if let Some(ext) = handle(&native_id) {
+                                ext.Remove(&BrowserExtensionRemoveCompletedHandler::create(
+                                    Box::new(|_| Ok(())),
+                                ))?;
                             }
                         }
                     }
                 }
-                let _ = tx.send(());
                 Ok(())
-            },
-        ));
-        profile7
-            .GetBrowserExtensions(&handler)
-            .map_err(|e| format!("{e}"))?;
-        let _ = webview2_com::wait_with_pump(rx);
+            }),
+        ))
     }
-    Ok(())
+}
+
+fn add_extension(
+    profile: &ICoreWebView2Profile7,
+    item_id: String,
+    dir_path: &str,
+    proxy: tao::event_loop::EventLoopProxy<EngineEvent>,
+) -> windows_core::Result<()> {
+    let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |err, ext| {
+        let result = (|| -> windows_core::Result<String> {
+            err?;
+            let ext = ext.ok_or_else(|| windows_core::Error::from(E_POINTER))?;
+            let mut id = PWSTR::null();
+            unsafe { ext.Id(&mut id)? };
+            Ok(take_pwstr(id))
+        })()
+        .map_err(|e| e.to_string());
+        let _ = proxy.send_event(EngineEvent::ExtensionLoaded {
+            item_id: item_id.clone(),
+            result,
+        });
+        Ok(())
+    }));
+    unsafe { profile.AddBrowserExtension(&HSTRING::from(dir_path), &handler) }
 }
 
 #[cfg(test)]

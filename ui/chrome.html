@@ -328,6 +328,7 @@
     flex: 1;
     overflow-y: auto;
     overflow-x: hidden;
+    scroll-behavior: smooth;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -942,7 +943,9 @@
     height: 30px;
     padding: 0 12px;
     gap: 6px;
-    overflow-x: auto;
+    overflow: visible;
+    position: relative;
+    z-index: 8;
   }
   #stage-bookmarks.shown { display: flex; }
 
@@ -998,6 +1001,25 @@
     background: var(--hover);
     color: var(--ink);
   }
+  .bm-folder { position: relative; }
+  .bm-drop {
+    display: none;
+    position: absolute;
+    top: 26px;
+    left: 0;
+    min-width: 180px;
+    max-width: 280px;
+    max-height: 240px;
+    overflow-y: auto;
+    background: var(--ground);
+    border: 1px solid var(--hairline);
+    border-radius: 8px;
+    box-shadow: var(--shadow-soft);
+    padding: 4px;
+    z-index: 40;
+  }
+  .bm-folder.open .bm-drop { display: flex; flex-direction: column; gap: 2px; }
+  .bm-drop .bm-chip { width: 100%; justify-content: flex-start; }
 
   #card-shell {
     flex: 1;
@@ -1097,6 +1119,7 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+    scroll-behavior: smooth;
     display: flex;
     flex-direction: column;
     gap: 4px;
@@ -1546,7 +1569,7 @@
     background: var(--ground); color: var(--ink); font-weight: 500;
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.07);
   }
-  .s-content { flex: 1; min-width: 0; overflow-y: auto; padding: 24px 28px 36px 28px; }
+  .s-content { flex: 1; min-width: 0; overflow-y: auto; scroll-behavior: smooth; padding: 24px 28px 36px 28px; }
   .s-page-h {
     font-size: 17px; font-weight: 600; color: var(--ink); margin: 0 0 18px 0;
     display: flex; align-items: center; justify-content: space-between;
@@ -1638,15 +1661,6 @@
     background: var(--ground); border: 1px solid var(--hairline);
   }
 
-  /* Password Save Offer Pill */
-  #pw-offer-pill {
-    position: fixed; top: 14px; right: 16px; z-index: 95;
-    background: var(--ground); border: 1px solid var(--hairline);
-    border-radius: 12px; box-shadow: var(--shadow-modal);
-    padding: 10px 12px; display: none; align-items: center; gap: 10px;
-  }
-  #pw-offer-pill.shown { display: flex; }
-
   /* Context menu inside Chrome */
   #ctx-menu {
     position: fixed;
@@ -1701,32 +1715,6 @@
     flex-direction: row;
     position: relative;
   }
-
-  /* Floating In-Page Account / Autofill Card (Accounts.swift) */
-  #account-card {
-    position: fixed;
-    min-width: 240px;
-    max-width: 340px;
-    background: var(--ground);
-    border: 1px solid var(--hairline);
-    border-radius: 10px;
-    box-shadow: var(--shadow-modal);
-    padding: 5px;
-    display: none;
-    flex-direction: column;
-    z-index: 105;
-  }
-  #account-card.shown { display: flex; }
-  .acct-row {
-    padding: 7px 9px;
-    border-radius: 7px;
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    cursor: pointer;
-    text-align: left;
-  }
-  .acct-row:hover { background: var(--wash); }
 
   /* 4-Page Onboarding Plate (Welcome.swift) */
   .welcome-card {
@@ -1979,21 +1967,11 @@
   </main>
 </div>
 
-<!-- Floating In-Page Account & Form Autofill Card -->
-<div id="account-card"></div>
-
 <!-- Hover Thumbnail Preview Tooltip for Pins -->
 <div id="pin-preview">
   <img id="pin-preview-img" alt="">
   <div id="pin-preview-title" style="font-size:11.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div>
   <div id="pin-preview-url" style="font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div>
-</div>
-
-<!-- Password Save Offer Pill -->
-<div id="pw-offer-pill">
-  <span style="font-size:12.5px">Save password for <strong id="pw-offer-host"></strong>?</span>
-  <button class="pill-btn primary" onclick="post({action:'confirmSavePassword'})">Save</button>
-  <button class="pill-btn" onclick="post({action:'dismissSavePassword'})">Not now</button>
 </div>
 
 <!-- Unified Overlay Layer (replaces transparent overlay_window) -->
@@ -2147,6 +2125,7 @@ const ICON_PATHS = {
   pause: '<path d="M9 6v12M15 6v12"/>',
   play: '<path d="m7 5 11 7-11 7z"/>',
   bookmark: '<path d="M6 4h12v16l-6-4-6 4z"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   settings: '<path d="M4 7h16M4 17h16M9 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0M13 17a2 2 0 1 0 4 0 2 2 0 1 0-4 0"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
@@ -2262,6 +2241,12 @@ function cardPicSvg(isCard) {
 
 function esc(s) {
   return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+// A string argument for inline on* handlers. esc() alone is not enough there:
+// the browser decodes entities before running the script.
+function jsArg(s) {
+  return esc(JSON.stringify(String(s ?? '')));
 }
 
 function showToast(msg) {
@@ -2411,6 +2396,58 @@ function renderAddressLine(container, active) {
 // =========================================================================
 // Main Chrome Render
 // =========================================================================
+let openBmFolder = '';
+
+function bookmarkFoldersOf(s) {
+  const folders = (s.bookmarkFolders && s.bookmarkFolders.length) ? s.bookmarkFolders.slice() : ['Bookmarks'];
+  for (const b of (s.bookmarks || [])) {
+    const name = (b.folder || 'Bookmarks').trim() || 'Bookmarks';
+    if (!folders.includes(name)) folders.push(name);
+  }
+  return folders;
+}
+
+function bookmarkChipHtml(b, iconsOnly) {
+  const fav = faviconUrlFor(b.url);
+  const ch = esc((b.title || b.url).charAt(0).toUpperCase());
+  const glyph = fav
+    ? `<span class="tab-glyph has-img" style="width:13px;height:13px;font-size:9px"><img src="${esc(fav)}" style="width:13px;height:13px" onerror="this.parentElement.classList.remove('has-img');this.replaceWith(document.createTextNode('${ch}'))"></span>`
+    : `<span class="tab-glyph" style="width:13px;height:13px;font-size:9px">${ch}</span>`;
+  return `
+    <button class="bm-chip" data-bm-url="${esc(b.url)}" title="${esc(b.title)} — ${esc(b.url)}">
+      ${glyph}
+      ${iconsOnly ? '' : `<span>${esc(b.title)}</span>`}
+    </button>`;
+}
+
+function renderBookmarkBarHtml(s) {
+  const folders = bookmarkFoldersOf(s);
+  const bookmarks = s.bookmarks || [];
+  const loose = bookmarks.filter(b => ((b.folder || 'Bookmarks').trim() || 'Bookmarks') === 'Bookmarks');
+  const folderHtml = folders.filter(name => name !== 'Bookmarks').map(name => {
+    const kids = bookmarks.filter(b => ((b.folder || '').trim() || 'Bookmarks') === name);
+    const open = openBmFolder === name ? ' open' : '';
+    return `
+      <div class="bm-folder${open}" data-bm-folder="${esc(name)}">
+        <button class="bm-chip" data-bm-folder-toggle="${esc(name)}" title="${esc(name)}">
+          ${ico('folder', 12)}
+          <span>${esc(name)}</span>
+        </button>
+        <div class="bm-drop">
+          ${kids.length ? kids.map(b => bookmarkChipHtml(b, false)).join('') : `<div style="padding:8px;color:var(--muted);font-size:12px">Empty folder</div>`}
+        </div>
+      </div>`;
+  }).join('');
+  return `
+    ${loose.slice(0, 18).map(b => bookmarkChipHtml(b, s.prefs.bookmarks_icons_only)).join('')}
+    ${folderHtml}`;
+}
+
+function bookmarkFolderOptions(selected) {
+  const folders = bookmarkFoldersOf(STATE || { bookmarks: [], bookmarkFolders: ['Bookmarks'] });
+  return folders.map(name => `<option value="${esc(name)}" ${name === selected ? 'selected' : ''}>${esc(name)}</option>`).join('');
+}
+
 function renderAll(s) {
   STATE = s;
   applyThemeAndLayout(s);
@@ -2499,19 +2536,8 @@ function renderAll(s) {
   const stageBm = document.getElementById('stage-bookmarks');
   const sideBm = document.getElementById('side-bookmarks-slot');
   const showBmBar = s.prefs.bookmarks_bar && (!s.prefs.bookmarks_new_tab_only || (active && !active.url));
-  if (showBmBar && s.bookmarks.length > 0) {
-    const bmHtml = s.bookmarks.slice(0, 18).map(b => {
-      const fav = faviconUrlFor(b.url);
-      const ch = esc((b.title || b.url).charAt(0).toUpperCase());
-      const glyph = fav
-        ? `<span class="tab-glyph has-img" style="width:13px;height:13px;font-size:9px"><img src="${esc(fav)}" style="width:13px;height:13px" onerror="this.parentElement.classList.remove('has-img');this.replaceWith(document.createTextNode('${ch}'))"></span>`
-        : `<span class="tab-glyph" style="width:13px;height:13px;font-size:9px">${ch}</span>`;
-      return `
-      <button class="bm-chip" data-bm-url="${esc(b.url)}" title="${esc(b.title)} — ${esc(b.url)}">
-        ${glyph}
-        ${s.prefs.bookmarks_icons_only ? '' : `<span>${esc(b.title)}</span>`}
-      </button>`;
-    }).join('');
+  if (showBmBar) {
+    const bmHtml = renderBookmarkBarHtml(s);
     if (s.prefs.bookmarks_side && s.prefs.tabs_layout !== 'top') {
       sideBm.innerHTML = `<div style="display:flex;flex-wrap:wrap;gap:2px;padding:0 2px 6px 2px">${bmHtml}</div>`;
       stageBm.classList.remove('shown'); stageBm.innerHTML = '';
@@ -2614,7 +2640,7 @@ function renderAll(s) {
         listHtml += fTabs.map(t => rowCls(t, null)).join('');
         if (isRss && (f.feed_items || []).length) {
           listHtml += f.feed_items.slice(0, 6).map(item => `
-            <button class="tab-row" style="height:24px" onclick="post({action:'newTabUrl',url:'${esc(item.url)}'})" title="${esc(item.title)}">
+            <button class="tab-row" style="height:24px" onclick="post({action:'newTabUrl',url:${jsArg(item.url)}})" title="${esc(item.title)}">
               <span class="tab-glyph" style="width:12px;height:12px;font-size:8px">•</span>
               <span class="tab-title" style="font-size:11.5px">${esc(item.title)}</span>
             </button>`).join('');
@@ -2707,7 +2733,7 @@ function renderAll(s) {
         </button>
       </div>`).join('');
     document.getElementById('top-foot-group').innerHTML = `
-      <button class="icon-btn" onclick="post({action:'openInternalTab',url:'sift://bookmarks'})" title="Bookmarks">${ico('bookmark')}</button>
+      <button class="icon-btn" id="top-bookmarks" onclick="post({action:'openInternalTab',url:'sift://bookmarks'})" title="Bookmarks">${ico('bookmark')}</button>
       <button class="icon-btn" onclick="post({action:'openInternalTab',url:'sift://history'})" title="History">${ico('clock')}</button>
       <button class="icon-btn" onclick="post({action:'openInternalTab',url:'sift://settings'})" title="Settings">${ico('settings')}</button>`;
   }
@@ -2895,7 +2921,7 @@ function renderSpacesDrawer(s) {
     </div>
     <div style="display:flex;flex-direction:column;gap:2px">
       ${s.spaces.map(sp => `
-        <div class="list-item" style="padding:5px 7px" onclick="post({action:'switchSpace',spaceId:'${esc(sp.id)}'});spacesDrawerOpen=false;">
+        <div class="list-item" style="padding:5px 7px" onclick="post({action:'switchSpace',spaceId:${jsArg(sp.id)}});spacesDrawerOpen=false;">
           <span style="width:8px;height:8px;border-radius:50%;background:${SPACE_DOTS[sp.colour] || SPACE_DOTS[0]}"></span>
           <span style="flex:1;font-size:12px;font-weight:${sp.id===s.activeSpaceId?600:400}">${esc(sp.name)}</span>
           ${sp.id === s.activeSpaceId ? `<span style="color:var(--muted)">${ico('check', 12)}</span>` : ''}
@@ -2905,7 +2931,7 @@ function renderSpacesDrawer(s) {
       <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;padding:4px;border-top:1px solid var(--hairline)">
         <span style="font-size:11px;color:var(--muted)">Space tint</span>
         <div style="display:flex;gap:5px">
-          ${SPACE_DOTS.map((col, ci) => `<button onclick="post({action:'colourSpace',id:'${esc(activeSpace.id)}',colour:${ci}})" style="width:14px;height:14px;border-radius:50%;background:${col};border:${activeSpace.colour===ci?'2px solid var(--ink)':'1px solid var(--hairline)'}" title="Space color"></button>`).join('')}
+          ${SPACE_DOTS.map((col, ci) => `<button onclick="post({action:'colourSpace',id:${jsArg(activeSpace.id)},colour:${ci}})" style="width:14px;height:14px;border-radius:50%;background:${col};border:${activeSpace.colour===ci?'2px solid var(--ink)':'1px solid var(--hairline)'}" title="Space color"></button>`).join('')}
         </div>
       </div>` : ''}
     <div style="display:flex;flex-direction:column;gap:4px;padding-top:4px;border-top:1px solid var(--hairline)">
@@ -2946,10 +2972,10 @@ function renderSiteStrip(s, active) {
       <button onclick="post({action:'zoomReset'})">${zoomPct}%</button>
       <button onclick="post({action:'zoomStep',delta:0.1})">+</button>
     </div>
-    ${h ? `<button class="pill-btn ${!shieldPaused && s.prefs.shielded ? 'primary' : ''}" onclick="post({action:'toggleShieldHost',host:'${esc(h)}'})">Ad Shield</button>` : ''}
-    ${h ? `<button class="pill-btn ${duskOn ? 'primary' : ''}" onclick="post({action:'toggleDuskSite',host:'${esc(h)}'})">Dusk</button>` : ''}
-    ${h ? `<button class="pill-btn ${awakeSite ? 'primary' : ''}" onclick="post({action:'toggleAwakeSite',host:'${esc(h)}'})">Stay Awake</button>` : ''}
-    ${h ? `<button class="pill-btn ${autoTrans ? 'primary' : ''}" onclick="post({action:'toggleAlwaysTranslate',host:'${esc(h)}'})">${autoTrans ? 'Auto-Translate On' : 'Translate'}</button>` : ''}
+    ${h ? `<button class="pill-btn ${!shieldPaused && s.prefs.shielded ? 'primary' : ''}" onclick="post({action:'toggleShieldHost',host:${jsArg(h)}})">Ad Shield</button>` : ''}
+    ${h ? `<button class="pill-btn ${duskOn ? 'primary' : ''}" onclick="post({action:'toggleDuskSite',host:${jsArg(h)}})">Dusk</button>` : ''}
+    ${h ? `<button class="pill-btn ${awakeSite ? 'primary' : ''}" onclick="post({action:'toggleAwakeSite',host:${jsArg(h)}})">Stay Awake</button>` : ''}
+    ${h ? `<button class="pill-btn ${autoTrans ? 'primary' : ''}" onclick="post({action:'toggleAlwaysTranslate',host:${jsArg(h)}})">${autoTrans ? 'Auto-Translate On' : 'Translate'}</button>` : ''}
     <button class="pill-btn" onclick="post({action:'toggleReader'})">Reader</button>
     <button class="pill-btn" onclick="post({action:'togglePiP'})">Float Video</button>
     <button class="pill-btn" onclick="post({action:'capturePage'})">Capture</button>
@@ -3083,6 +3109,22 @@ function renderOverlay() {
 
   bd.className = 'shown';
 
+  if (m === 'confirmInstall') {
+    host.innerHTML = `
+      <div class="omni-container" onclick="event.stopPropagation()">
+        <div class="omni-box" style="height:auto;display:block;padding:20px">
+          <div style="font-size:15px;font-weight:600;margin-bottom:8px">Add this extension to Sift?</div>
+          <div style="color:var(--muted);font-size:12px;word-break:break-all">${esc(OVERLAY.initialText || '')}</div>
+          <p style="font-size:12.5px">Extensions can read and change data on the sites they run on.</p>
+          <div style="display:flex;gap:8px;justify-content:flex-end">
+            <button class="pill-btn" onclick="closeOverlay()">Cancel</button>
+            <button class="pill-btn primary" onclick="post({action:'confirmStoreInstall'})">Add Extension</button>
+          </div>
+        </div>
+      </div>`;
+    return;
+  }
+
   if (m === 'welcome') {
     host.innerHTML = renderWelcomeHtml();
     return;
@@ -3128,15 +3170,15 @@ function renderOverlay() {
           ${h ? `
           <div class="s-row"><div class="s-row-main"><div class="s-row-top">
             <span class="s-row-title">Block ads on ${esc(h)}</span>
-            <button class="switch ${!shieldPaused && OVERLAY.prefs.shielded ? 'on' : ''}" onclick="post({action:'toggleShieldHost',host:'${esc(h)}'})"></button>
+            <button class="switch ${!shieldPaused && OVERLAY.prefs.shielded ? 'on' : ''}" onclick="post({action:'toggleShieldHost',host:${jsArg(h)}})"></button>
           </div></div></div>
           <div class="s-row"><div class="s-row-main"><div class="s-row-top">
             <span class="s-row-title">Darken this site (Dusk)</span>
-            <button class="switch ${(duskSite ?? OVERLAY.prefs.darkens_pages) && !OVERLAY.prefs.dusk_paused_everywhere ? 'on' : ''}" onclick="post({action:'toggleDuskSite',host:'${esc(h)}'})"></button>
+            <button class="switch ${(duskSite ?? OVERLAY.prefs.darkens_pages) && !OVERLAY.prefs.dusk_paused_everywhere ? 'on' : ''}" onclick="post({action:'toggleDuskSite',host:${jsArg(h)}})"></button>
           </div></div></div>
           <div class="s-row"><div class="s-row-main"><div class="s-row-top">
             <span class="s-row-title">Keep this site awake</span>
-            <button class="switch ${awakeSite ? 'on' : ''}" onclick="post({action:'toggleAwakeSite',host:'${esc(h)}'})"></button>
+            <button class="switch ${awakeSite ? 'on' : ''}" onclick="post({action:'toggleAwakeSite',host:${jsArg(h)}})"></button>
           </div></div></div>` : ''}
           <div class="s-row">
             <div class="s-row-main" style="display:flex;flex-wrap:wrap;gap:6px">
@@ -3171,7 +3213,7 @@ function renderOverlay() {
         </div>
         <div class="switcher-grid">
           ${items.map((t, idx) => `
-            <div class="sw-tile ${idx === switcherPicked ? 'picked' : ''}" onclick="post({action:'selectTab',tabId:'${esc(t.id)}'});closeOverlay()">
+            <div class="sw-tile ${idx === switcherPicked ? 'picked' : ''}" onclick="post({action:'selectTab',tabId:${jsArg(t.id)}});closeOverlay()">
               ${t.preview ? `<img class="sw-preview" src="${esc(t.preview)}" alt="">` : ''}
               <div style="font-weight:500;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.title || 'New Tab')}</div>
               <div style="font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.url || 'Blank tab')}</div>
@@ -3199,7 +3241,7 @@ function renderOverlay() {
                 <div style="font-size:12.5px;font-weight:500">${esc(r.label)}</div>
                 <div style="font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(r.selector)}</div>
               </div>
-              <button class="pill-btn" onclick="post({action:'restoreHidden',selector:'${esc(r.selector)}'})">Restore</button>
+              <button class="pill-btn" onclick="post({action:'restoreHidden',selector:${jsArg(r.selector)}})">Restore</button>
             </div>`).join('') : `<div style="padding:24px;text-align:center;color:var(--muted)">Nothing hidden on this site yet. Press Ctrl+Shift+H to pick any element to hide.</div>`}
         </div>
       </div>`;
@@ -3215,7 +3257,7 @@ function renderOverlay() {
         </div>
         <textarea id="site-css-area" class="s-area" style="min-height:220px" placeholder="/* Custom page style rules for ${esc(OVERLAY.currentHost || 'this site')} */">${esc(OVERLAY.currentSiteCss || '')}</textarea>
         <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px">
-          <button class="pill-btn primary" onclick="post({action:'saveSiteStyle',host:'${esc(OVERLAY.currentHost || '')}',css:document.getElementById('site-css-area').value})">Apply & Save</button>
+          <button class="pill-btn primary" onclick="post({action:'saveSiteStyle',host:${jsArg(OVERLAY.currentHost || '')},css:document.getElementById('site-css-area').value})">Apply & Save</button>
         </div>
       </div>`;
     return;
@@ -3235,6 +3277,43 @@ function renderOverlay() {
         </div>
       </div>`;
     document.getElementById('tile-title').focus();
+    return;
+  }
+
+  if (m === 'addBookmark') {
+    const active = STATE && STATE.tabs.find(t => t.id === STATE.activeTabId);
+    const curUrl = (active && active.url && !active.url.startsWith('sift://')) ? active.url : '';
+    const curTitle = (active && (active.custom_name || active.title)) || '';
+    host.innerHTML = `
+      <div class="pop-card" onclick="event.stopPropagation()">
+        <div class="pop-head"><span style="font-weight:600;font-size:14px">Add website</span></div>
+        <div style="display:flex;flex-direction:column;gap:8px">
+          <input id="bm-title" class="s-input" placeholder="Name" value="${esc(curTitle)}">
+          <input id="bm-url" class="s-input" placeholder="https://example.com" value="${esc(curUrl)}">
+          <select id="bm-folder" class="s-input">${bookmarkFolderOptions('Bookmarks')}</select>
+          <div style="display:flex;justify-content:flex-end;gap:6px;margin-top:4px">
+            <button class="pill-btn" onclick="closeOverlay()">Cancel</button>
+            <button class="pill-btn primary" onclick="post({action:'addBookmark',title:document.getElementById('bm-title').value,url:document.getElementById('bm-url').value,folder:document.getElementById('bm-folder').value})">Add</button>
+          </div>
+        </div>
+      </div>`;
+    document.getElementById('bm-url').focus();
+    return;
+  }
+
+  if (m === 'addBookmarkFolder') {
+    host.innerHTML = `
+      <div class="pop-card" onclick="event.stopPropagation()">
+        <div class="pop-head"><span style="font-weight:600;font-size:14px">New bookmark folder</span></div>
+        <div style="display:flex;flex-direction:column;gap:8px">
+          <input id="bm-folder-name" class="s-input" placeholder="Folder name (e.g. Work or Reading)">
+          <div style="display:flex;justify-content:flex-end;gap:6px;margin-top:4px">
+            <button class="pill-btn" onclick="closeOverlay()">Cancel</button>
+            <button class="pill-btn primary" onclick="post({action:'createBookmarkFolder',name:document.getElementById('bm-folder-name').value})">Create</button>
+          </div>
+        </div>
+      </div>`;
+    document.getElementById('bm-folder-name').focus();
     return;
   }
 
@@ -3282,7 +3361,7 @@ function renderOverlay() {
         </div>
         <div class="pop-list">
           ${OVERLAY.spaces.map(sp => `
-            <div class="list-item" onclick="post({action:'switchSpace',spaceId:'${esc(sp.id)}'});closeOverlay()">
+            <div class="list-item" onclick="post({action:'switchSpace',spaceId:${jsArg(sp.id)}});closeOverlay()">
               <span style="width:9px;height:9px;border-radius:50%;background:${SPACE_DOTS[sp.colour] || SPACE_DOTS[0]}"></span>
               <span style="flex:1;font-weight:${sp.id === OVERLAY.activeSpaceId ? 600 : 400}">${esc(sp.name)}</span>
               ${sp.id === OVERLAY.activeSpaceId ? `<span style="color:var(--muted)">${ico('check', 13)}</span>` : ''}
@@ -3290,7 +3369,7 @@ function renderOverlay() {
           <div class="hairline-sep" style="margin:6px 4px"></div>
           <div style="font-size:11px;font-weight:600;color:var(--muted);padding:2px 8px">Profiles (${profs.length})</div>
           ${profs.map(pr => `
-            <div class="list-item" onclick="post({action:'switchProfile',profileId:'${esc(pr.id)}'});closeOverlay()">
+            <div class="list-item" onclick="post({action:'switchProfile',profileId:${jsArg(pr.id)}});closeOverlay()">
               <span style="color:var(--muted)">${ico('person', 13)}</span>
               <span style="flex:1;font-weight:${pr.id === OVERLAY.activeProfileId ? 600 : 400}">${esc(pr.name)}</span>
               ${pr.id === OVERLAY.activeProfileId ? `<span style="color:var(--muted)">${ico('check', 13)}</span>` : ''}
@@ -3360,7 +3439,7 @@ function renderWelcomeHtml(data) {
         </div>
       </div>
       <div style="font-size:11.5px;color:var(--muted);text-align:center;margin-top:12px">
-        Local-first privacy: history, passwords, cards, and private tabs stay on this PC.
+        Local-first privacy: history and private tabs stay on this PC.
       </div>`;
   } else if (step === 1) {
     body = `
@@ -3370,7 +3449,7 @@ function renderWelcomeHtml(data) {
       </div>
       <div class="w-wash-card">
         ${sources.length ? sources.map(src => `
-          <div class="s-row" style="cursor:pointer" onclick="welcomeSourceId='${esc(src.id)}';refreshWelcomeView()">
+          <div class="s-row" style="cursor:pointer" onclick="welcomeSourceId=${jsArg(src.id)};refreshWelcomeView()">
             <span class="s-row-ico">${ico('globe', 13)}</span>
             <div class="s-row-main">
               <div class="s-row-top">
@@ -3395,7 +3474,7 @@ function renderWelcomeHtml(data) {
                   <input type="checkbox" ${welcomeImportExt?'checked':''} onchange="welcomeImportExt=this.checked"> Extensions
                 </label>
               </div>
-              <button class="pill-btn primary" onclick="post({action:'importFromBrowser',sourceId:'${esc(welcomeSourceId)}',bookmarks:welcomeImportBm,extensions:welcomeImportExt})">Import from Browser</button>
+              <button class="pill-btn primary" onclick="post({action:'importFromBrowser',sourceId:${jsArg(welcomeSourceId)},bookmarks:welcomeImportBm,extensions:welcomeImportExt})">Import from Browser</button>
             </div>
           </div>` : ''}
       </div>
@@ -3447,7 +3526,7 @@ function renderWelcomeHtml(data) {
           <div class="s-row-main"><div class="s-row-top">
             <div><div class="s-row-title">A colour per space</div><div class="s-row-detail">Soft edge tint across sidebar and toolbar</div></div>
             <div style="display:flex;gap:6px;align-items:center">
-              ${SPACE_DOTS.map((col, ci) => `<button onclick="post({action:'colourSpace',id:'${esc(curSpace.id)}',colour:${ci}})" style="width:16px;height:16px;border-radius:50%;background:${col};border:${curSpace.colour===ci?'2px solid var(--ink)':'1px solid var(--hairline)'}" title="Pick space color"></button>`).join('')}
+              ${SPACE_DOTS.map((col, ci) => `<button onclick="post({action:'colourSpace',id:${jsArg(curSpace.id)},colour:${ci}})" style="width:16px;height:16px;border-radius:50%;background:${col};border:${curSpace.colour===ci?'2px solid var(--ink)':'1px solid var(--hairline)'}" title="Pick space color"></button>`).join('')}
             </div>
           </div></div>
         </div>` : ''}
@@ -3558,6 +3637,20 @@ function drawOmniList() {
   });
 }
 
+// Every state push rebuilds these views, so carry typed-but-unsubmitted text across.
+function takeDrafts(root, view) {
+  const drafts = root.dataset.view === view
+    ? [...root.querySelectorAll('input[id], textarea[id]')]
+        .filter(el => el.value !== el.defaultValue)
+        .map(el => [el.id, el.value])
+    : [];
+  root.dataset.view = view;
+  return () => drafts.forEach(([id, value]) => {
+    const el = document.getElementById(id);
+    if (el) el.value = value;
+  });
+}
+
 function renderInternalWorkspace(kind, s) {
   const container = document.getElementById('internal-page');
   if (!container) return;
@@ -3571,6 +3664,7 @@ function renderInternalWorkspace(kind, s) {
   const prevPageScroll = container.querySelector('.ws-page')?.scrollTop || 0;
   const prevWelcomeScroll = container.querySelector('.welcome-body')?.scrollTop || 0;
 
+  const restoreDrafts = takeDrafts(container, kind);
   const data = Object.assign({}, s, s.internal || {});
   if (kind === 'welcome') {
     container.innerHTML = `<div class="ws-page" style="align-items:center;justify-content:center;padding:24px;overflow-y:auto">${renderWelcomeHtml(data)}</div>`;
@@ -3579,6 +3673,8 @@ function renderInternalWorkspace(kind, s) {
   } else {
     container.innerHTML = `<div class="ws-page"><div class="ws-list-wrap">${renderPanelListHtml(kind, data)}</div></div>`;
   }
+
+  restoreDrafts();
 
   const sc = container.querySelector('.s-content');
   if (sc && prevContentScroll) sc.scrollTop = prevContentScroll;
@@ -3618,7 +3714,7 @@ function renderPanelListHtml(kind, data) {
       <input id="panel-filter" class="s-input" style="margin-bottom:12px" placeholder="Search auto-closed tabs..." value="${esc(listFilter)}" oninput="listFilter=this.value;if(STATE)renderInternalWorkspace('archive',STATE)">
       <div class="ws-scroll">
         ${items.length ? items.map(t => `
-          <div class="list-item" onclick="post({action:'restoreArchivedTab',id:'${esc(t.id)}'})">
+          <div class="list-item" onclick="post({action:'restoreArchivedTab',id:${jsArg(t.id)}})">
             <span class="sug-glyph">${ico('archive', 11)}</span>
             <div style="flex:1;min-width:0">
               <div style="font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.title || t.url)}</div>
@@ -3630,7 +3726,36 @@ function renderPanelListHtml(kind, data) {
   }
   if (kind === 'bookmarks') {
     const bms = src.bookmarks || [];
-    const items = bms.filter(b => b.title.toLowerCase().includes(q) || b.url.toLowerCase().includes(q));
+    const folders = bookmarkFoldersOf(src);
+    const items = bms.filter(b => b.title.toLowerCase().includes(q) || b.url.toLowerCase().includes(q) || (b.folder || '').toLowerCase().includes(q));
+    const grouped = folders.map(name => {
+      const kids = items.filter(b => ((b.folder || 'Bookmarks').trim() || 'Bookmarks') === name);
+      if (q && !kids.length && !name.toLowerCase().includes(q)) return '';
+      return `
+        <div style="margin-bottom:14px">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin:0 0 6px 2px">
+            <div style="font-size:12px;font-weight:600;color:var(--muted)">${ico('folder', 12)} ${esc(name)}</div>
+            ${name !== 'Bookmarks' ? `<button class="pill-btn" style="height:22px;font-size:11px" onclick="post({action:'removeBookmarkFolder',name:${jsArg(name)}})">Delete folder</button>` : ''}
+          </div>
+          ${kids.length ? kids.map(b => {
+            const fav = faviconUrlFor(b.url);
+            const ch = esc((b.title || b.url).charAt(0).toUpperCase());
+            const glyph = fav
+              ? `<span class="sug-glyph" style="background:transparent"><img src="${esc(fav)}" loading="lazy" style="width:14px;height:14px;border-radius:3px" onerror="this.parentElement.style.background='';this.replaceWith(document.createTextNode('${ch}'))"></span>`
+              : `<span class="sug-glyph">${ch}</span>`;
+            return `
+            <div class="list-item" onclick="post({action:'navigate',url:${jsArg(b.url)}})">
+              ${glyph}
+              <div style="flex:1;min-width:0">
+                <div style="font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(b.title)}</div>
+                <div style="font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(b.url)}</div>
+              </div>
+              <select class="s-input" style="width:120px;height:26px;font-size:11px" onclick="event.stopPropagation()" onchange="post({action:'moveBookmark',id:${jsArg(b.id)},folder:this.value})">${bookmarkFolderOptions((b.folder || 'Bookmarks').trim() || 'Bookmarks')}</select>
+              <button class="sug-del" title="Remove bookmark" onclick="event.stopPropagation();post({action:'removeBookmark',id:${jsArg(b.id)}})">${ico('close', 11)}</button>
+            </div>`;
+          }).join('') : `<div style="padding:10px 4px;color:var(--muted);font-size:12px">No sites in this folder</div>`}
+        </div>`;
+    }).join('');
     return `
       <div class="ws-head">
         <div>
@@ -3638,28 +3763,15 @@ function renderPanelListHtml(kind, data) {
           <div style="font-size:12px;color:var(--muted);margin-top:2px">${bms.length} saved bookmark${bms.length === 1 ? '' : 's'}</div>
         </div>
         <div style="display:flex;gap:6px">
+          <button class="pill-btn" onclick="post({action:'openOverlay',mode:'addBookmark'})">Add site</button>
+          <button class="pill-btn" onclick="post({action:'openOverlay',mode:'addBookmarkFolder'})">New folder</button>
           <button class="pill-btn" onclick="post({action:'importBookmarks'})">Import</button>
           <button class="pill-btn" onclick="post({action:'exportBookmarks'})">Export</button>
         </div>
       </div>
       <input id="panel-filter" class="s-input" style="margin-bottom:12px" placeholder="Search bookmarks..." value="${esc(listFilter)}" oninput="listFilter=this.value;if(STATE)renderInternalWorkspace('bookmarks',STATE)">
       <div class="ws-scroll">
-        ${items.length ? items.map(b => {
-          const fav = faviconUrlFor(b.url);
-          const ch = esc((b.title || b.url).charAt(0).toUpperCase());
-          const glyph = fav
-            ? `<span class="sug-glyph" style="background:transparent"><img src="${esc(fav)}" loading="lazy" style="width:14px;height:14px;border-radius:3px" onerror="this.parentElement.style.background='';this.replaceWith(document.createTextNode('${ch}'))"></span>`
-            : `<span class="sug-glyph">${ch}</span>`;
-          return `
-          <div class="list-item" onclick="post({action:'navigate',url:'${esc(b.url)}'})">
-            ${glyph}
-            <div style="flex:1;min-width:0">
-              <div style="font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(b.title)}</div>
-              <div style="font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(b.url)}</div>
-            </div>
-            <button class="sug-del" title="Remove bookmark" onclick="event.stopPropagation();post({action:'removeBookmark',id:'${esc(b.id)}'})">${ico('close', 11)}</button>
-          </div>`;
-        }).join('') : `<div style="padding:36px;text-align:center;color:var(--muted)">No bookmarks match</div>`}
+        ${grouped || `<div style="padding:36px;text-align:center;color:var(--muted)">No bookmarks match</div>`}
       </div>`;
   }
   if (kind === 'history') {
@@ -3682,13 +3794,13 @@ function renderPanelListHtml(kind, data) {
             ? `<span class="sug-glyph" style="background:transparent"><img src="${esc(fav)}" loading="lazy" style="width:14px;height:14px;border-radius:3px" onerror="this.parentElement.style.background='';this.replaceWith(document.createTextNode('${ch}'))"></span>`
             : `<span class="sug-glyph">${ch}</span>`;
           return `
-          <div class="list-item" onclick="post({action:'navigate',url:'${esc(h.url)}'})">
+          <div class="list-item" onclick="post({action:'navigate',url:${jsArg(h.url)}})">
             ${glyph}
             <div style="flex:1;min-width:0">
               <div style="font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(h.title || h.url)}</div>
               <div style="font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(h.url)}</div>
             </div>
-            <button class="sug-del" title="Delete from history" onclick="event.stopPropagation();post({action:'deleteHistoryUrl',url:'${esc(h.url)}'})">${ico('close', 11)}</button>
+            <button class="sug-del" title="Delete from history" onclick="event.stopPropagation();post({action:'deleteHistoryUrl',url:${jsArg(h.url)}})">${ico('close', 11)}</button>
           </div>`;
         }).join('') || `<div style="padding:36px;text-align:center;color:var(--muted)">No browsing history yet</div>`}
       </div>`;
@@ -3704,7 +3816,7 @@ function renderPanelListHtml(kind, data) {
     </div>
     <div class="ws-scroll">
       ${dls.length ? dls.map(d => `
-        <div class="list-item" onclick="post({action:'openPath',path:'${esc(d.save_path)}'})">
+        <div class="list-item" onclick="post({action:'openPath',path:${jsArg(d.save_path)}})">
           <span class="sug-glyph">${ico('download', 12)}</span>
           <div style="flex:1;min-width:0">
             <div style="font-size:13px;font-weight:500">${esc(d.filename)}</div>
@@ -3728,7 +3840,6 @@ const SETTINGS_BLOCKS = [
     { id: 'spaces', title: 'Spaces & Accounts', icon: 'spaces' },
   ],
   [
-    { id: 'passwords', title: 'Passwords', icon: 'key' },
     { id: 'privacy', title: 'Privacy', icon: 'shield' },
     { id: 'extensions', title: 'Extensions', icon: 'puzzle' },
     { id: 'keyboard', title: 'Keyboard & Mouse', icon: 'keyboard' },
@@ -3789,8 +3900,6 @@ function renderSettingsHtml(data, inTab) {
   const p = src.prefs;
   const q = settingsQuery.trim().toLowerCase();
   const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
-  const me = src.contact || {};
-  const cards = src.cards || [];
   const exts = src.extensions || [];
   const profs = src.profiles || [];
   const histLen = (src.history || []).length;
@@ -3823,10 +3932,10 @@ function renderSettingsHtml(data, inTab) {
                 <div class="s-row-title">Built-in workspace tabs & low memory use</div>
                 <div class="s-row-detail">Settings, Bookmarks, History, and Downloads open right inside browser tabs while resting tabs release memory automatically.</div>
               </div></div>`),
-            sItem('Built-in ad blocker, profiles & local vault', 'Stops trackers before pages load, isolates profiles for multiple accounts, and keeps passwords encrypted on this PC', 'ad blocker privacy profiles accounts passwords vault',
+            sItem('Built-in ad blocker and profiles', 'Stops trackers before pages load, and isolates profiles for multiple accounts', 'ad blocker privacy profiles accounts',
               `<div class="s-row"><span class="s-row-ico">${ico('shield', 13)}</span><div class="s-row-main">
-                <div class="s-row-title">Built-in ad blocker, profiles & local vault</div>
-                <div class="s-row-detail">Stops trackers before pages load, isolates profiles for multiple accounts, and keeps passwords encrypted on this PC.</div>
+                <div class="s-row-title">Built-in ad blocker and profiles</div>
+                <div class="s-row-detail">Stops trackers before pages load, and isolates profiles for multiple accounts.</div>
               </div></div>`),
           ]
         }
@@ -4215,8 +4324,8 @@ function renderSettingsHtml(data, inTab) {
                       <span style="flex:1;font-size:12.5px;font-weight:${pr.id===src.activeProfileId?600:400}">${esc(pr.name)}</span>
                       ${pr.id === src.activeProfileId
                         ? `<span class="sug-key" style="color:var(--safe)">Active</span>`
-                        : `<button class="pill-btn" onclick="post({action:'switchProfile',profileId:'${esc(pr.id)}'})">Switch</button>`}
-                      ${pr.id !== 'personal' ? `<button class="pill-btn" onclick="post({action:'deleteProfile',id:'${esc(pr.id)}'})">Delete</button>` : ''}
+                        : `<button class="pill-btn" onclick="post({action:'switchProfile',profileId:${jsArg(pr.id)}})">Switch</button>`}
+                      ${pr.id !== 'personal' ? `<button class="pill-btn" onclick="post({action:'deleteProfile',id:${jsArg(pr.id)}})">Delete</button>` : ''}
                     </div>`).join('')}
                 </div>
               </div></div>`),
@@ -4244,14 +4353,14 @@ function renderSettingsHtml(data, inTab) {
                 <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px">
                   ${(src.spaces || []).map(sp => `
                     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                      <input class="s-input" style="flex:1;min-width:100px" value="${esc(sp.name)}" onchange="post({action:'renameSpace',id:'${esc(sp.id)}',name:this.value})">
-                      <select class="s-select" onchange="post({action:'setSpaceProfile',id:'${esc(sp.id)}',profileId:this.value})">
+                      <input class="s-input" style="flex:1;min-width:100px" value="${esc(sp.name)}" onchange="post({action:'renameSpace',id:${jsArg(sp.id)},name:this.value})">
+                      <select class="s-select" onchange="post({action:'setSpaceProfile',id:${jsArg(sp.id)},profileId:this.value})">
                         ${profs.map(pr => `<option value="${esc(pr.id)}" ${(sp.profile_id||'personal')===pr.id?'selected':''}>${esc(pr.name)}</option>`).join('')}
                       </select>
-                      <select class="s-select" onchange="post({action:'colourSpace',id:'${esc(sp.id)}',colour:parseInt(this.value)})">
+                      <select class="s-select" onchange="post({action:'colourSpace',id:${jsArg(sp.id)},colour:parseInt(this.value)})">
                         ${['None','Blue','Green','Orange','Red','Violet'].map((c,ci) => `<option value="${ci}" ${sp.colour===ci?'selected':''}>${c}</option>`).join('')}
                       </select>
-                      ${sp.id !== '00000000-0000-0000-0000-000000000001' ? `<button class="pill-btn" onclick="post({action:'deleteSpace',id:'${esc(sp.id)}'})">Delete</button>` : ''}
+                      ${sp.id !== '00000000-0000-0000-0000-000000000001' ? `<button class="pill-btn" onclick="post({action:'deleteSpace',id:${jsArg(sp.id)}})">Delete</button>` : ''}
                     </div>`).join('')}
                 </div>
               </div></div>`),
@@ -4266,93 +4375,6 @@ function renderSettingsHtml(data, inTab) {
                 <div><div class="s-row-title">Pin Folders & Live Feeds</div><div class="s-row-detail">Organize pins or follow news feeds directly in your sidebar</div></div>
                 <button class="pill-btn" onclick="post({action:'openOverlay',mode:'addFolder'})">+ New Folder</button>
               </div></div></div>`),
-          ]
-        }
-      ]
-    },
-
-    passwords: {
-      title: 'Passwords & Autofill',
-      groups: [
-        {
-          title: 'Sign-ins & Passkeys',
-          icon: 'key',
-          items: [
-            sItem('Offer to save passwords', 'Saved securely and encrypted privately on this PC', 'save passwords vault security',
-              rowToggle('pw_save', 'Offer to save passwords', 'Stored securely and encrypted privately on this PC', 'saves_passwords', p.saves_passwords, null, 'key')),
-            sItem('Fill in sign-ins from focused input card', 'Click a username or password box to pick saved accounts right below it', 'autofill passwords login accounts',
-              rowToggle('pw_fill', 'Fill in sign-ins from focused input card', 'Click a username or password box to see matching accounts beneath it', 'fills_passwords', p.fills_passwords, null, 'person')),
-            sItem('Allow passkeys & Windows Hello sign-in', 'Sign in to websites faster with Windows Hello or passkeys', 'passkeys windows hello biometric',
-              rowToggle('passkeys', 'Allow passkeys & Windows Hello sign-in', 'Sign in cleanly with passkeys via Windows Hello', 'passkeys_enabled', p.passkeys_enabled, null, 'shield')),
-            sItem('Confirm with Windows before autofilling', 'Prompts before filling saved sign-ins on websites', 'unlock before fill confirm windows hello autofill',
-              rowToggle('pw_unlock', 'Confirm with Windows before autofilling', 'Requires confirmation before filling saved sign-ins', 'unlock_before_fill', p.unlock_before_fill, null, 'shield')),
-            sItem('Saved accounts', `${(src.credentials||[]).length} saved login${(src.credentials||[]).length===1?'':'s'}`, 'manage saved passwords accounts add delete copy',
-              `<div class="s-row"><div class="s-row-main">
-                <div class="s-row-top">
-                  <span class="s-row-title">Saved accounts (${(src.credentials||[]).length})</span>
-                  <button class="pill-btn" onclick="const f=document.getElementById('add-pw-form');f.style.display=f.style.display==='flex'?'none':'flex'">+ Add Account</button>
-                </div>
-                <div id="add-pw-form" style="display:none;gap:6px;margin-top:8px;flex-wrap:wrap">
-                  <input id="pw-host" class="s-input" placeholder="Site (e.g. google.com)">
-                  <input id="pw-user" class="s-input" placeholder="Username / Email">
-                  <input id="pw-pass" class="s-input" type="password" placeholder="Password">
-                  <button class="pill-btn primary" onclick="post({action:'addCredential',host:document.getElementById('pw-host').value,username:document.getElementById('pw-user').value,password:document.getElementById('pw-pass').value})">Save</button>
-                </div>
-                <div style="margin-top:8px;display:flex;flex-direction:column;gap:4px">
-                  ${(src.credentials||[]).map(c => `
-                    <div style="display:flex;align-items:center;gap:8px;padding:4px 0;border-top:1px solid var(--hairline)">
-                      <span style="font-size:12px;font-weight:500">${esc(c.host)}</span>
-                      <span style="font-size:12px;color:var(--muted);flex:1">${esc(c.username)}</span>
-                      <button class="pill-btn" onclick="post({action:'copyCredential',id:'${esc(c.id)}'})">Copy</button>
-                      <button class="pill-btn" onclick="post({action:'deleteCredential',id:'${esc(c.id)}'})">Delete</button>
-                    </div>`).join('')}
-                </div>
-              </div></div>`),
-          ]
-        },
-        {
-          title: 'Contact Card & Payment Cards',
-          icon: 'person',
-          items: [
-            sItem('Fill in your contact details', 'Offered beneath name, email, phone, and address fields', 'contact details autofill me card email phone address',
-              rowToggle('contacts_fill', 'Fill in your contact details', 'Offered beneath focused name, email, phone, and address boxes', 'fills_contacts', p.fills_contacts)),
-            sItem('Your Me Card', 'Save your name, email, phone, and address for one-click form filling', 'me card personal info contact form',
-              `<div class="s-row"><div class="s-row-main">
-                <div class="s-row-title" style="margin-bottom:6px">Your Me Card</div>
-                <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
-                  <input id="me-name" class="s-input" placeholder="Full Name" value="${esc(me.name||'')}">
-                  <input id="me-email" class="s-input" placeholder="Email" value="${esc(me.email||'')}">
-                  <input id="me-phone" class="s-input" placeholder="Phone" value="${esc(me.phone||'')}">
-                  <input id="me-street" class="s-input" placeholder="Street Address" value="${esc(me.street||'')}">
-                  <input id="me-city" class="s-input" placeholder="City" value="${esc(me.city||'')}">
-                  <input id="me-zip" class="s-input" placeholder="ZIP / Postal Code" value="${esc(me.zip||'')}">
-                </div>
-                <div style="margin-top:8px;display:flex;justify-content:flex-end">
-                  <button class="pill-btn" onclick="post({action:'saveContactCard',contact:{name:document.getElementById('me-name').value,email:document.getElementById('me-email').value,phone:document.getElementById('me-phone').value,street:document.getElementById('me-street').value,city:document.getElementById('me-city').value,zip:document.getElementById('me-zip').value,state:'',country:''}})">Save Me Card</button>
-                </div>
-              </div></div>`),
-            sItem('Payment cards saved locally', 'Encrypted on this PC only; security codes are never saved', 'payment cards credit card autofill',
-              rowToggle('cards_fill', 'Payment cards saved locally', 'Stored privately on this PC only; security codes are never saved', 'fills_cards', p.fills_cards)
-              + `<div class="s-row"><div class="s-row-main">
-                <div class="s-row-top">
-                  <span class="s-row-title">Saved Cards (${cards.length})</span>
-                  <button class="pill-btn" onclick="const f=document.getElementById('add-card-form');f.style.display=f.style.display==='flex'?'none':'flex'">+ Add Card</button>
-                </div>
-                <div id="add-card-form" style="display:none;gap:6px;margin-top:8px;flex-wrap:wrap">
-                  <input id="cc-holder" class="s-input" placeholder="Name on Card">
-                  <input id="cc-num" class="s-input" placeholder="Card Number">
-                  <input id="cc-mm" class="s-input" style="width:54px" placeholder="MM">
-                  <input id="cc-yy" class="s-input" style="width:54px" placeholder="YY">
-                  <button class="pill-btn primary" onclick="post({action:'addPaymentCard',holder:document.getElementById('cc-holder').value,number:document.getElementById('cc-num').value,expMonth:document.getElementById('cc-mm').value,expYear:document.getElementById('cc-yy').value})">Save Card</button>
-                </div>
-                ${cards.map(cd => `
-                  <div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-top:1px solid var(--hairline);margin-top:6px">
-                    <span style="color:var(--muted)">${ico('card', 13)}</span>
-                    <span style="font-size:12px;font-weight:500">${esc(cd.network)} ···· ${esc(cd.last4)}</span>
-                    <span style="font-size:12px;color:var(--muted);flex:1">${esc(cd.holder)} (${esc(cd.exp_month)}/${esc(cd.exp_year)})</span>
-                    <button class="pill-btn" onclick="post({action:'deletePaymentCard',id:'${esc(cd.id)}'})">Remove</button>
-                  </div>`).join('')}
-              </div></div>`),
           ]
         }
       ]
@@ -4410,7 +4432,7 @@ function renderSettingsHtml(data, inTab) {
                 <div class="s-row-title">Add from Chrome Web Store</div>
                 <div class="s-row-detail">Paste a Chrome Web Store link or extension ID to download and install</div>
                 <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
-                  <input id="ext-store-inp" class="s-input" style="flex:1;min-width:200px" placeholder="https://chromewebstore.google.com/detail/... or ID">
+                  <input id="ext-store-inp" class="s-input" style="flex:1;min-width:200px" placeholder="https://chromewebstore.google.com/detail/... or ID" onkeydown="if(event.key==='Enter')post({action:'installExtensionFromStore',input:this.value})">
                   <button class="pill-btn primary" onclick="post({action:'installExtensionFromStore',input:document.getElementById('ext-store-inp').value})">Add Extension</button>
                   <button class="pill-btn" onclick="post({action:'openChromeWebStore'})">Open Web Store</button>
                 </div>
@@ -4440,14 +4462,19 @@ function renderSettingsHtml(data, inTab) {
                         <span class="tab-badge" style="margin-left:6px">v${esc(ext.version)}</span>
                       </div>
                       <div style="display:flex;align-items:center;gap:8px">
-                        <button class="pill-btn" onclick="post({action:'removeExtension',id:'${esc(ext.id)}'})">Remove</button>
-                        <button class="switch ${ext.enabled?'on':''}" onclick="post({action:'toggleExtension',id:'${esc(ext.id)}',enabled:${!ext.enabled}})"></button>
+                        <button class="pill-btn" onclick="post({action:'removeExtension',id:${jsArg(ext.id)}})">Remove</button>
+                        <button class="switch ${ext.enabled?'on':''}" onclick="post({action:'toggleExtension',id:${jsArg(ext.id)},enabled:${!ext.enabled}})"></button>
                       </div>
                     </div>
                     ${ext.description ? `<div class="s-row-detail">${esc(ext.description)}</div>` : ''}
-                    <div style="display:flex;gap:14px;margin-top:6px;font-size:11.5px;color:var(--muted)">
+                    <div class="s-row-detail">${!(ext.sites||[]).length ? 'Asks for no website access'
+                      : ext.sites.some(x => x === '<all_urls>' || x.includes('://*/')) ? 'Can run on all websites'
+                      : 'Can run on: ' + esc(ext.sites.slice(0, 4).join(', ')) + (ext.sites.length > 4 ? ` and ${ext.sites.length - 4} more` : '')}</div>
+                    <div style="display:flex;align-items:center;flex-wrap:wrap;gap:14px;margin-top:6px;font-size:11.5px;color:var(--muted)">
+                      ${ext.enabled && ext.popup_page ? `<button class="pill-btn" onclick="post({action:'openExtensionPage',id:${jsArg(ext.id)},page:'popup'})">Open</button>` : ''}
+                      ${ext.enabled && ext.options_page ? `<button class="pill-btn" onclick="post({action:'openExtensionPage',id:${jsArg(ext.id)},page:'options'})">Options</button>` : ''}
                       <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer">
-                        <input type="checkbox" ${ext.allow_private?'checked':''} onchange="post({action:'toggleExtensionPrivate',id:'${esc(ext.id)}',allow:this.checked})"> Allow in private tabs
+                        <input type="checkbox" ${ext.allow_private?'checked':''} onchange="post({action:'toggleExtensionPrivate',id:${jsArg(ext.id)},allow:this.checked})"> Allow in private tabs
                       </label>
                     </div>
                   </div>
@@ -4609,21 +4636,37 @@ function renderSettingsHtml(data, inTab) {
 // =========================================================================
 // Unified Custom Right-Click Context Menus (Sidebar, Home & Web Pages)
 // =========================================================================
+function editItems(canEdit, canCopy) {
+  const item = (cmd, label, key) =>
+    `<button class="ctx-item" data-edit-cmd="${cmd}"><span>${label}</span><span class="ctx-key">${key}</span></button>`;
+  return (canEdit ? item('cut', 'Cut', 'Ctrl+X') : '')
+    + (canCopy ? item('copy', 'Copy', 'Ctrl+C') : '')
+    + (canEdit ? item('paste', 'Paste', 'Ctrl+V') : '')
+    + item('selectAll', 'Select All', 'Ctrl+A');
+}
+
+// Clicking a menu item must not pull focus out of the text box being edited.
+document.getElementById('ctx-menu').addEventListener('mousedown', (e) => e.preventDefault());
+
 function openContextMenuAt(x, y, itemsHtml, payload) {
   ctxPayload = payload;
   const menu = document.getElementById('ctx-menu');
   menu.innerHTML = itemsHtml;
   menu.style.left = Math.max(6, Math.min(x, window.innerWidth - 224)) + 'px';
-  menu.style.top = Math.max(6, Math.min(y, window.innerHeight - 360)) + 'px';
   menu.classList.add('shown');
+  menu.style.top = Math.max(6, Math.min(y, window.innerHeight - menu.offsetHeight - 6)) + 'px';
   siftSpring(menu, { opacity: [0, 1], transform: ['scale(0.96)', 'scale(1)'] }, 'fast');
 }
 
-window.__showPageContextMenu = (info, snapUrl) => {
+let snapClearTimer = 0;
+
+window.__showPageContextMenu = async (info, snapUrl, seq) => {
+  clearTimeout(snapClearTimer);
   if (snapUrl) {
     const cs = document.getElementById('card-snap');
     cs.src = snapUrl;
     cs.style.display = 'block';
+    try { await cs.decode(); } catch {}
   }
   const { x, y, href, mediaSrc, mediaKind, selection, isEditable, canBack, canForward, readerMode } = info;
   const escAttr = (v) => esc(v || '');
@@ -4644,15 +4687,10 @@ window.__showPageContextMenu = (info, snapUrl) => {
       <button class="ctx-item" data-page-act="openMedia"><span>Open ${mediaKind === 'video' ? 'Video' : 'Image'} in New Tab</span></button>
       <button class="ctx-item" data-page-act="copyMedia"><span>Copy ${mediaKind === 'video' ? 'Video' : 'Image'} Address</span></button>`;
   }
+  html += `<div class="ctx-sep"></div>` + editItems(isEditable, isEditable || !!selection);
   if (selection) {
     const short = selection.length > 22 ? selection.slice(0, 22) + '…' : selection;
-    html += `<div class="ctx-sep"></div>
-      <button class="ctx-item" data-page-act="copySel"><span>Copy Text</span></button>
-      <button class="ctx-item" data-page-act="searchSel"><span>Search "${escAttr(short)}"</span></button>`;
-  }
-  if (isEditable) {
-    html += `<div class="ctx-sep"></div>
-      <button class="ctx-item" data-page-act="pasteEditable"><span>Paste</span></button>`;
+    html += `<button class="ctx-item" data-page-act="searchSel"><span>Search "${escAttr(short)}"</span></button>`;
   }
   html += `<div class="ctx-sep"></div>
     <button class="ctx-item" data-page-act="bookmark"><span>Bookmark This Page</span></button>
@@ -4663,18 +4701,31 @@ window.__showPageContextMenu = (info, snapUrl) => {
     <button class="ctx-item" data-page-act="siteStyle"><span>Customize Page Look…</span></button>`;
 
   openContextMenuAt(x, y, html, info);
+
+  // Hide the live page only once its snapshot and the menu are on screen.
+  let told = false;
+  const ready = () => { if (!told) { told = true; post({ action: 'pageCtxReady', seq }); } };
+  requestAnimationFrame(() => requestAnimationFrame(ready));
+  setTimeout(ready, 100);
 };
 
 document.addEventListener('contextmenu', (e) => {
   e.preventDefault();
   if (!STATE) return;
 
+  const field = e.target.closest('textarea, input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]):not([type=button])');
+  if (field) {
+    field.focus();
+    openContextMenuAt(e.clientX, e.clientY, editItems(!field.readOnly, true), { kind: 'field' });
+    return;
+  }
+
   const navBtn = e.target.closest('[data-act="back"], [data-act="forward"]');
   if (navBtn) {
     const active = STATE.tabs.find(t => t.id === STATE.activeTabId);
     const items = ((active && active.nav_history) || []).slice().reverse().slice(0, 10);
     const html = items.length
-      ? items.map(u => `<button class="ctx-item" onclick="post({action:'navigate',url:'${esc(u)}'});hideCtx()"><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(u.replace(/^https?:\/\/(www\.)?/, ''))}</span></button>`).join('')
+      ? items.map(u => `<button class="ctx-item" onclick="post({action:'navigate',url:${jsArg(u)}});hideCtx()"><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(u.replace(/^https?:\/\/(www\.)?/, ''))}</span></button>`).join('')
       : `<button class="ctx-item" disabled><span>No tab history yet</span></button>`;
     openContextMenuAt(e.clientX, e.clientY, html, { kind: 'navHist' });
     return;
@@ -4708,6 +4759,31 @@ document.addEventListener('contextmenu', (e) => {
     return;
   }
 
+  const bmBar = e.target.closest('#stage-bookmarks, #side-bookmarks-slot, #btn-bookmarks, #top-bookmarks');
+  if (bmBar) {
+    const chip = e.target.closest('[data-bm-url]');
+    const folder = e.target.closest('[data-bm-folder]');
+    const barOn = !!STATE.prefs.bookmarks_bar;
+    const doorOn = !STATE.prefs.hides_bookmarks_door;
+    let html = `
+      <button class="ctx-item" onclick="post({action:'openOverlay',mode:'addBookmark'});hideCtx()"><span>Add page…</span></button>
+      <button class="ctx-item" onclick="post({action:'openOverlay',mode:'addBookmarkFolder'});hideCtx()"><span>Add folder…</span></button>`;
+    if (chip) {
+      html = `
+      <button class="ctx-item" onclick="post({action:'navigate',url:${jsArg(chip.dataset.bmUrl)}});hideCtx()"><span>Open</span></button>
+      <div class="ctx-sep"></div>` + html;
+    } else if (folder) {
+      html += `<div class="ctx-sep"></div>
+      <button class="ctx-item" onclick="post({action:'removeBookmarkFolder',name:${jsArg(folder.dataset.bmFolder)}});hideCtx()"><span>Delete folder</span></button>`;
+    }
+    html += `<div class="ctx-sep"></div>
+      <button class="ctx-item" onclick="post({action:'openInternalTab',url:'sift://bookmarks'});hideCtx()"><span>Open bookmarks manager</span></button>
+      <button class="ctx-item" onclick="togglePref('bookmarks_bar', ${!barOn});hideCtx()"><span>${barOn ? 'Hide bookmark bar' : 'Show bookmark bar'}</span></button>
+      <button class="ctx-item" onclick="togglePref('hides_bookmarks_door', ${doorOn});hideCtx()"><span>${doorOn ? 'Hide all bookmarks button' : 'Show all bookmarks button'}</span></button>`;
+    openContextMenuAt(e.clientX, e.clientY, html, { kind: 'bookmarks' });
+    return;
+  }
+
   const folderEl = e.target.closest('[data-toggle-folder]');
   if (folderEl) {
     const fid = folderEl.dataset.toggleFolder;
@@ -4718,16 +4794,26 @@ document.addEventListener('contextmenu', (e) => {
     return;
   }
 
-  // Blank sidebar or Home canvas right-click
+  // Tab actions belong to the sidebar, tab bar and Home canvas only, not to
+  // Settings and other internal pages that share this webview.
+  if (!e.target.closest('#sidebar, #top-strip, #home-canvas')) {
+    if (String(window.getSelection()).trim()) {
+      openContextMenuAt(e.clientX, e.clientY, editItems(false, true), { kind: 'field' });
+    } else {
+      hideCtx();
+    }
+    return;
+  }
+
+  const activeTab = STATE.tabs.find(t => t.id === STATE.activeTabId);
+  const pinLabel = activeTab && activeTab.pinned ? 'Unpin Tab' : 'Pin Tab';
   openContextMenuAt(e.clientX, e.clientY, `
     <button class="ctx-item" onclick="post({action:'newTab'});hideCtx()"><span>New Tab</span><span class="ctx-key">Ctrl+T</span></button>
     <button class="ctx-item" onclick="post({action:'shortcut',key:'n',shift:true,alt:false});hideCtx()"><span>New Private Tab</span><span class="ctx-key">Ctrl+Shift+N</span></button>
     <button class="ctx-item" onclick="post({action:'reopenClosedTab'});hideCtx()"><span>Reopen Closed Tab</span><span class="ctx-key">Ctrl+Shift+T</span></button>
-    <div class="ctx-sep"></div>
-    <button class="ctx-item" onclick="post({action:'openOverlay',mode:'addFolder'});hideCtx()"><span>New Pin / RSS Folder…</span></button>
-    <button class="ctx-item" onclick="settingsPage='themes';post({action:'openOverlay',mode:'settings'});hideCtx()"><span>Theme Settings…</span></button>
-    <button class="ctx-item" onclick="post({action:'openOverlay',mode:'settings'});hideCtx()"><span>Settings</span><span class="ctx-key">Ctrl+,</span></button>
-  `, { kind: 'blank' });
+    ${activeTab ? `<div class="ctx-sep"></div>
+    <button class="ctx-item" data-ctx-act="togglePin"><span>${pinLabel}</span></button>` : ''}
+  `, { kind: 'tabBar', tabId: activeTab ? activeTab.id : null });
 });
 
 function hideCtx() {
@@ -4735,8 +4821,15 @@ function hideCtx() {
   const wasPage = ctxPayload && ctxPayload.kind === undefined && menu.classList.contains('shown');
   menu.classList.remove('shown');
   const cs = document.getElementById('card-snap');
-  if (cs) { cs.style.display = 'none'; cs.removeAttribute('src'); }
-  if (wasPage) post({ action: 'closePageCtx' });
+  const clearSnap = () => { if (cs) { cs.style.display = 'none'; cs.removeAttribute('src'); } };
+  // Leave the snapshot up briefly so the live page is back before it goes.
+  clearTimeout(snapClearTimer);
+  if (wasPage) {
+    snapClearTimer = setTimeout(clearSnap, 120);
+    post({ action: 'closePageCtx' });
+  } else {
+    clearSnap();
+  }
 }
 
 window.__setPeekBackdrop = (snapUrl) => {
@@ -4750,6 +4843,12 @@ window.__setPeekBackdrop = (snapUrl) => {
 // Unified Click & Drag Handlers
 // =========================================================================
 document.addEventListener('click', (e) => {
+  const editBtn = e.target.closest('[data-edit-cmd]');
+  if (editBtn) {
+    post({ action: 'editCommand', cmd: editBtn.dataset.editCmd, tabId: (ctxPayload && ctxPayload.tabId) || null });
+    hideCtx();
+    return;
+  }
   if (!e.target.closest('#ctx-menu')) hideCtx();
   if (spacesDrawerOpen && !e.target.closest('#spaces-drawer') && !e.target.closest('#space-menu-btn')) {
     spacesDrawerOpen = false;
@@ -4833,6 +4932,14 @@ document.addEventListener('click', (e) => {
 
   const actBtn = e.target.closest('[data-act]');
   if (actBtn) { post({ action: actBtn.dataset.act }); return; }
+
+  const bmFolderToggle = e.target.closest('[data-bm-folder-toggle]');
+  if (bmFolderToggle) {
+    const name = bmFolderToggle.dataset.bmFolderToggle;
+    openBmFolder = openBmFolder === name ? '' : name;
+    if (STATE) renderAll(STATE);
+    return;
+  }
 
   const bmChip = e.target.closest('[data-bm-url]');
   if (bmChip) { post({ action: 'navigate', url: bmChip.dataset.bmUrl }); return; }
@@ -5100,34 +5207,6 @@ function drawHomeSuggestions() {
   });
 }
 
-// Floating in-page AccountList / Contact / Card autofill card (Accounts.swift)
-let LAST_ACCOUNT_CARD = null;
-window.__showAccountCard = (payload) => {
-  const el = document.getElementById('account-card');
-  if (!payload || !payload.items || !payload.items.length) {
-    el.classList.remove('shown');
-    el.innerHTML = '';
-    LAST_ACCOUNT_CARD = null;
-    return;
-  }
-  LAST_ACCOUNT_CARD = payload;
-  const shell = document.getElementById('card-shell').getBoundingClientRect();
-  const rect = payload.rect || { left: 20, top: 60, bottom: 90 };
-  const x = Math.max(8, Math.min(window.innerWidth - 310, Math.round(shell.left + rect.left)));
-  const y = Math.min(window.innerHeight - 160, Math.round(shell.top + rect.bottom + 6));
-  el.style.left = x + 'px';
-  el.style.top = y + 'px';
-  el.innerHTML = payload.items.map((item, idx) => `
-    <button class="acct-row" onmousedown="event.preventDefault();post({action:'fillAccountItem',idx:${idx}})">
-      <span class="sug-glyph">${ico(item.kind === 'card' ? 'card' : item.kind === 'contact' ? 'person' : 'key', 12)}</span>
-      <div style="flex:1;min-width:0">
-        <div style="font-size:12.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(item.title)}</div>
-        <div style="font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(item.subtitle)}</div>
-      </div>
-    </button>`).join('');
-  el.classList.add('shown');
-};
-
 // Chrome keyboard handling (Ctrl badges + Escape + Switcher + Ctrl+Z outside text inputs)
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Control') {
@@ -5200,16 +5279,6 @@ window.__setHoverLink = (url) => {
   else { pill.classList.remove('shown'); }
 };
 window.__showToast = showToast;
-window.__showPasswordOffer = (host) => {
-  const p = document.getElementById('pw-offer-pill');
-  if (host) {
-    document.getElementById('pw-offer-host').textContent = host;
-    p.classList.add('shown');
-  } else {
-    p.classList.remove('shown');
-  }
-};
-
 post({ action: 'chromeReady' });
 </script>
 </body>
