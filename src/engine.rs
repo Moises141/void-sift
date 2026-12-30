@@ -125,6 +125,8 @@ pub enum EngineEvent {
     RevealStartup,
     WakeTick,
     AnimTick(u64),
+    FlushSave,
+    FlushChrome,
 }
 
 #[derive(Debug)]

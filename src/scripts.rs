@@ -96,6 +96,7 @@ pub fn build_page_init_script(
   window.__siftShaping = {shaping_hide};
   {READER_JS}
   {PAGE_HELPERS_JS}
+  {SMOOTH_SCROLL_JS}
 
   // Dirty form input tracking so tab sleeping never drops unsaved typing
   document.addEventListener('input', function(e) {{
@@ -196,6 +197,7 @@ pub fn build_page_init_script(
         CURTAIN_PICKER_JS = CURTAIN_PICKER_JS,
         READER_JS = READER_JS,
         PAGE_HELPERS_JS = PAGE_HELPERS_JS,
+        SMOOTH_SCROLL_JS = SMOOTH_SCROLL_JS,
     )
 }
 
@@ -693,7 +695,8 @@ window.__siftReaderToggle = function(dark) {
   wrap.insertBefore(h1, wrap.firstChild);
   document.body.appendChild(wrap);
   document.body.appendChild(pill);
-  window.scrollTo(0, 0);
+  if (window.__siftSmoothScrollTo) window.__siftSmoothScrollTo(0);
+  else window.scrollTo(0, 0);
   if (!isRawMd && mdLink && mdLink.href && !wrap.innerText.trim()) { bCopyMd.click(); }
   return true;
 };
@@ -764,13 +767,155 @@ window.__siftFind = function(query, backwards) {
     count = m ? m.length : 0;
   } catch (e) {}
   var found = false;
+  var before = window.scrollY || document.documentElement.scrollTop || 0;
   try {
     found = window.find(query, false, !!backwards, true, false, false, false);
   } catch (e) {}
+  if (found) {
+    var dest = window.scrollY || document.documentElement.scrollTop || 0;
+    var sel = null;
+    try { sel = window.getSelection(); } catch (e) {}
+    var node = sel && sel.rangeCount ? sel.getRangeAt(0).startContainer : null;
+    var el = node ? (node.nodeType === 1 ? node : node.parentElement) : null;
+    window.scrollTo(0, before);
+    if (el && el.scrollIntoView) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+    } else if (window.__siftSmoothScrollTo) {
+      window.__siftSmoothScrollTo(dest);
+    } else {
+      window.scrollTo(0, dest);
+    }
+  }
   if (window.__siftFindDone) window.__siftFindDone(count);
   return { found: found, count: count };
 };
 
+"#;
+
+/// Animates page scrolls for wheel, keyboard, same-page anchors, and find jumps.
+/// Runs inside the tab webview only; it never posts chrome IPC or touches disk.
+pub const SMOOTH_SCROLL_JS: &str = r#"
+(function() {
+  if (window.__siftSmoothScroll) return;
+  window.__siftSmoothScroll = true;
+  var reduce = false;
+  try { reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) {}
+  if (reduce) return;
+
+  try {
+    var style = document.createElement('style');
+    style.id = 'sift-smooth-scroll';
+    style.textContent = 'html{scroll-behavior:smooth}';
+    (document.documentElement || document.head).appendChild(style);
+  } catch (e) {}
+
+  function isDoc(el) {
+    return !el || el === document.body || el === document.documentElement || el === document.scrollingElement;
+  }
+  function scrollParent(node) {
+    var el = node && node.nodeType === 1 ? node : (node && node.parentElement);
+    while (el && !isDoc(el)) {
+      var st = window.getComputedStyle(el);
+      var oy = st.overflowY;
+      if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && el.scrollHeight > el.clientHeight + 1) return el;
+      el = el.parentElement;
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+  function readY(el) {
+    return isDoc(el) ? (window.scrollY || document.documentElement.scrollTop || 0) : el.scrollTop;
+  }
+  function writeY(el, y) {
+    if (isDoc(el)) window.scrollTo(0, y);
+    else el.scrollTop = y;
+  }
+  function maxY(el) {
+    if (isDoc(el)) {
+      var doc = document.documentElement;
+      return Math.max(0, (doc.scrollHeight || 0) - window.innerHeight);
+    }
+    return Math.max(0, el.scrollHeight - el.clientHeight);
+  }
+
+  var anim = 0;
+  var active = null;
+  var dest = 0;
+  function step() {
+    if (!active) { anim = 0; return; }
+    var cur = readY(active);
+    var next = cur + (dest - cur) * 0.28;
+    if (Math.abs(dest - next) < 0.6) {
+      writeY(active, dest);
+      anim = 0;
+      active = null;
+      return;
+    }
+    writeY(active, next);
+    anim = requestAnimationFrame(step);
+  }
+  function animateTo(el, y) {
+    active = el;
+    dest = Math.max(0, Math.min(maxY(el), y));
+    if (!anim) anim = requestAnimationFrame(step);
+  }
+  window.__siftSmoothScrollTo = function(y) {
+    animateTo(document.scrollingElement || document.documentElement, Number(y) || 0);
+  };
+
+  function editable(el) {
+    if (!el) return false;
+    var tag = el.tagName || '';
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!el.isContentEditable;
+  }
+
+  window.addEventListener('wheel', function(e) {
+    if (e.defaultPrevented || e.ctrlKey || e.metaKey) return;
+    if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+    if (e.target && e.target.closest && e.target.closest('canvas, [role="application"]')) return;
+    var el = scrollParent(e.target);
+    var delta = e.deltaY;
+    if (e.deltaMode === 1) delta *= 16;
+    else if (e.deltaMode === 2) delta *= (isDoc(el) ? window.innerHeight : el.clientHeight);
+    if (!delta) return;
+    var atTop = readY(el) <= 0 && delta < 0;
+    var atBottom = readY(el) >= maxY(el) - 1 && delta > 0;
+    if (!isDoc(el) && (atTop || atBottom)) el = document.scrollingElement || document.documentElement;
+    e.preventDefault();
+    var base = (active === el) ? dest : readY(el);
+    animateTo(el, base + delta);
+  }, { passive: false });
+
+  document.addEventListener('keydown', function(e) {
+    if (!e.isTrusted || e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey) return;
+    if (editable(e.target)) return;
+    var el = document.scrollingElement || document.documentElement;
+    var page = Math.max(80, window.innerHeight * 0.9);
+    var y = (active === el) ? dest : readY(el);
+    if (e.key === 'ArrowDown') y += 48;
+    else if (e.key === 'ArrowUp') y -= 48;
+    else if (e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)) y += page;
+    else if (e.key === 'PageUp' || (e.key === ' ' && e.shiftKey)) y -= page;
+    else if (e.key === 'Home') y = 0;
+    else if (e.key === 'End') y = maxY(el);
+    else return;
+    e.preventDefault();
+    animateTo(el, y);
+  }, true);
+
+  document.addEventListener('click', function(e) {
+    if (!e.isTrusted || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a) return;
+    var href = a.getAttribute('href') || '';
+    if (href.charAt(0) !== '#' || href.length < 2) return;
+    var id = decodeURIComponent(href.slice(1));
+    var target = document.getElementById(id) || document.getElementsByName(id)[0];
+    if (!target) return;
+    e.preventDefault();
+    target.scrollIntoView({ behavior: 'smooth', block: 'start', inline: 'nearest' });
+    try { history.pushState(null, '', href); } catch (err) {}
+  }, true);
+})();
 "#;
 
 #[cfg(test)]
@@ -784,5 +929,14 @@ mod tests {
         assert!(js.contains("hasDarkOrVideoSurface"));
         assert!(js.contains("r.width >= 320 && r.height >= 180"));
         assert!(js.contains("office-dusk"));
+    }
+
+    #[test]
+    fn init_script_installs_smooth_scrolling() {
+        let js = build_page_init_script("tab1", "", false, "", "", false, false, false);
+        assert!(js.contains("__siftSmoothScroll"));
+        assert!(js.contains("__siftSmoothScrollTo"));
+        assert!(js.contains("scrollIntoView"));
+        assert!(SMOOTH_SCROLL_JS.contains("prefers-reduced-motion"));
     }
 }

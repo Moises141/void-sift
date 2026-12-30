@@ -55,7 +55,7 @@ use crate::popup::{
     clamp_popup_size, is_sign_in_popup, place_popup, popup_init_script, DEFAULT_EXTENSION_HEIGHT,
     DEFAULT_EXTENSION_WIDTH, DEFAULT_SIGN_IN_HEIGHT, DEFAULT_SIGN_IN_WIDTH, POPUP_ID,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::num::NonZeroIsize;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
 use wry::raw_window_handle::{HandleError, HasWindowHandle, Win32WindowHandle, WindowHandle};
@@ -151,6 +151,10 @@ struct App {
     theme_image_shared: Arc<RwLock<Option<String>>>,
     window_revealed: bool,
     last_ram_trim_ts: i64,
+    save_dirty: Cell<bool>,
+    save_scheduled: Cell<bool>,
+    chrome_dirty: Cell<bool>,
+    chrome_scheduled: Cell<bool>,
 }
 
 impl App {
@@ -230,9 +234,29 @@ impl App {
     }
 
     fn save_all(&self) {
+        self.save_dirty.set(true);
+        if self.save_scheduled.replace(true) {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = proxy.send_event(EngineEvent::FlushSave);
+        });
+    }
+
+    fn flush_save(&self) {
+        self.save_scheduled.set(false);
+        if !self.save_dirty.replace(false) {
+            return;
+        }
         let pid = self.active_profile_id();
         store::save_json("settings.json", &self.prefs);
-        store::save_json("session.json", &self.session);
+        let mut session = self.session.clone();
+        for tab in &mut session.tabs {
+            tab.favicon_data = None;
+        }
+        store::save_json("session.json", &session);
         store::save_json(&store::scoped_store_name("bookmarks", &pid), &self.bookmarks);
         store::save_json(&store::scoped_store_name("history", &pid), &self.history);
         store::save_json("downloads.json", &self.downloads);
@@ -1260,6 +1284,7 @@ impl App {
             .with_default_context_menus(false)
             .with_browser_accelerator_keys(false)
             .with_url(url)
+            .with_initialization_script(scripts::SMOOTH_SCROLL_JS)
             .with_incognito(private)
             .with_profile_name(&profile_name)
             .with_navigation_handler(move |u| {
@@ -1499,6 +1524,29 @@ impl App {
     }
 
     fn push_chrome_state(&self) {
+        if !self.window_revealed {
+            self.emit_chrome_state();
+            return;
+        }
+        self.chrome_dirty.set(true);
+        if self.chrome_scheduled.replace(true) {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(32));
+            let _ = proxy.send_event(EngineEvent::FlushChrome);
+        });
+    }
+
+    fn flush_chrome_state(&self) {
+        self.chrome_scheduled.set(false);
+        if self.chrome_dirty.replace(false) {
+            self.emit_chrome_state();
+        }
+    }
+
+    fn emit_chrome_state(&self) {
         let internal = if self.active_tab().is_some_and(|t| t.is_internal()) {
             Some(self.build_workspace_extras())
         } else {
@@ -2129,7 +2177,7 @@ impl App {
                 if !self.prefs.welcomed {
                     self.open_internal_tab("sift://welcome");
                 }
-                self.push_chrome_state();
+                self.emit_chrome_state();
                 self.layout_webviews();
                 let proxy_trim = self.proxy.clone();
                 std::thread::spawn(move || {
@@ -4455,7 +4503,11 @@ fn build_popup(
             .map(|ctx| ctx.shield.cosmetic_css_for(page_host.as_deref()))
             .unwrap_or_default()
     };
-    let init_js = popup_init_script(&shield_css);
+    let init_js = format!(
+        "{}\n{}",
+        popup_init_script(&shield_css),
+        scripts::SMOOTH_SCROLL_JS
+    );
     let filter_nav = host.filter_ctx.clone();
     let proxy_nav = host.proxy.clone();
     let nested_host = host.clone();
@@ -4760,6 +4812,10 @@ pub fn run(initial_url: Option<String>) {
         theme_image_shared,
         window_revealed: false,
         last_ram_trim_ts: 0,
+        save_dirty: Cell::new(false),
+        save_scheduled: Cell::new(false),
+        chrome_dirty: Cell::new(false),
+        chrome_scheduled: Cell::new(false),
     };
 
     app.layout_webviews();
@@ -4771,7 +4827,7 @@ pub fn run(initial_url: Option<String>) {
                 if window_id == app.main_window.id() {
                     match event {
                         WindowEvent::CloseRequested => {
-                            app.save_all();
+                            app.flush_save();
                             *control_flow = ControlFlow::Exit;
                         }
                         WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
@@ -5140,8 +5196,13 @@ pub fn run(initial_url: Option<String>) {
                     }
                 }
                 EngineEvent::RevealStartup => app.reveal_window_once(),
-                EngineEvent::WakeTick => app.on_wake_tick(),
+                EngineEvent::WakeTick => {
+                    app.flush_save();
+                    app.on_wake_tick();
+                }
                 EngineEvent::AnimTick(anim_id) => app.step_animation(anim_id),
+                EngineEvent::FlushSave => app.flush_save(),
+                EngineEvent::FlushChrome => app.flush_chrome_state(),
             },
             _ => {}
         }
